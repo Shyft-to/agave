@@ -88,13 +88,11 @@ pub(super) fn child_bank_replay_start(
     if parent_slot != 0
         && parent_bank.block_id().is_none()
         && parent_bank.should_replay_from_blockstore()
-    {
-        if let Some(block_id) = blockstore
+        && let Some(block_id) = blockstore
             .get_block_id(parent_slot, migration_status)
             .expect("Blockstore should not fail")
-        {
-            parent_bank.set_block_id(Some(BlockId::from(block_id)));
-        }
+    {
+        parent_bank.set_block_id(Some(BlockId::from(block_id)));
     }
 
     // Genesis doesn't have a block id.
