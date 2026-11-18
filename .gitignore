@@ -42,3 +42,6 @@ log-*/
 
 # download-test-vectors.sh artifacts
 /fd-vectors/
+
+# Local-only docs (not tracked)
+/docs/
