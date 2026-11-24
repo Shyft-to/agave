@@ -1282,12 +1282,16 @@ fn recv_scheduler_input(
         if has_unblocked_task {
             return Ok(SchedulerInput::Unblocked);
         }
-        match new_tasks.try_recv() {
-            Ok(task) => return Ok(SchedulerInput::NewTask(task)),
+        // finished_idle sits above new_tasks so that the completion of a conflict chain's first
+        // (idle) task is not queued behind a burst of new tasks before its dependents are
+        // unblocked. Both finished arms dispatch the tasks their completion unblocked right away
+        // (see `dispatch_unblocked_then_check_block_cost_limits`).
+        match finished_idle.try_recv() {
+            Ok(result) => return Ok(SchedulerInput::FinishedIdle(result)),
             Err(TryRecvError::Disconnected) => return Err(TryRecvError::Disconnected),
             Err(TryRecvError::Empty) => {}
         }
-        finished_idle.try_recv().map(SchedulerInput::FinishedIdle)
+        new_tasks.try_recv().map(SchedulerInput::NewTask)
     })
 }
 
@@ -2356,11 +2360,11 @@ mod tests {
         assert!(matches!(recv(true), Ok(SchedulerInput::Unblocked)));
         assert!(matches!(
             recv(false),
-            Ok(SchedulerInput::NewTask(NewTaskPayload::CloseSubchannel))
+            Ok(SchedulerInput::FinishedIdle(Err(_)))
         ));
         assert!(matches!(
             recv(false),
-            Ok(SchedulerInput::FinishedIdle(Err(_)))
+            Ok(SchedulerInput::NewTask(NewTaskPayload::CloseSubchannel))
         ));
 
         drop(blocked_sender);
