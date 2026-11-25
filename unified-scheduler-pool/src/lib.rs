@@ -30,6 +30,7 @@ use {
     scopeguard::defer,
     solana_clock::Slot,
     solana_cost_model::transaction_cost::TrackedCost,
+    solana_metrics::pipeline_latency::PredecessorHandoff,
     solana_pubkey::Pubkey,
     solana_runtime::{
         bank::Bank,
@@ -685,6 +686,10 @@ fn signature_bytes(transaction: &impl TransactionWithMeta) -> [u8; 64] {
 struct ExecutedTask {
     task: Task,
     result: Result<TrackedCost>,
+    /// When this task's commit finished, on the handler (metrics only).
+    committed: Option<Instant>,
+    /// When the handler sent this task back to the scheduler (metrics only).
+    handed_back: Option<Instant>,
 }
 
 /// Each handler accumulates its timings here, and the scheduler thread merges them at the end
@@ -1324,7 +1329,12 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
         let mut timings = ExecuteTimings::default();
         let result = TH::handle(&mut timings, scheduling_context, &task, handler_context);
         handler_timings.lock().unwrap().accumulate(&timings);
-        ExecutedTask { task, result }
+        ExecutedTask {
+            task,
+            result,
+            committed: None,
+            handed_back: None,
+        }
     }
 
     fn take_handler_timings(handler_timings: &HandlerTimings, timings: &mut ExecuteTimings) {
@@ -1365,22 +1375,50 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
     }
 
     /// Dispatches the tasks unblocked by `executed_task` before checking its cost, so the check
-    /// overlaps with their execution.
+    /// overlaps with their execution. `had_unblocked_task` is the unblocked-queue state before
+    /// `deschedule_task` (see `predecessor_handoff`).
     fn dispatch_unblocked_then_check_block_cost_limits(
         state_machine: &mut SchedulingStateMachine,
-        runnable_task_sender: &chained_channel::ChainedChannelSender<Task, SchedulingContext>,
+        runnable_task_sender: &chained_channel::ChainedChannelSender<
+            (Task, Option<PredecessorHandoff>),
+            SchedulingContext,
+        >,
         executed_task: &ExecutedTask,
+        had_unblocked_task: bool,
         bank: &Bank,
     ) -> Result<()> {
         let tracked_cost = executed_task.result.clone()?;
+        let handoff = Self::predecessor_handoff(state_machine, had_unblocked_task, executed_task);
         while let Some(task) = state_machine.schedule_next_unblocked_task() {
-            runnable_task_sender.send_payload(task).unwrap();
+            runnable_task_sender.send_payload((task, handoff)).unwrap();
         }
         check_block_cost_limits(
             &mut bank.write_cost_tracker().unwrap(),
             executed_task.task.transaction(),
             tracked_cost,
         )
+    }
+
+    /// The finished `executed_task`'s stamps, to send with the tasks its completion just unblocked
+    /// (metrics only, `agave_scheduler_blocked_wait_split_us`). Takes one clock read on the
+    /// scheduler thread, and only when something was unblocked. `had_unblocked_task` is the
+    /// queue state before `deschedule_task`: if tasks were already waiting there (not unblocked by
+    /// this completion), nothing gets a handoff rather than being credited to this predecessor.
+    fn predecessor_handoff(
+        state_machine: &SchedulingStateMachine,
+        had_unblocked_task: bool,
+        executed_task: &ExecutedTask,
+    ) -> Option<PredecessorHandoff> {
+        if had_unblocked_task || !state_machine.has_unblocked_task() {
+            return None;
+        }
+        executed_task
+            .handed_back
+            .map(|handed_back| PredecessorHandoff {
+                committed: executed_task.committed,
+                handed_back,
+                unblocked: Instant::now(),
+            })
     }
 
     /// Returns `true` if the caller should abort.
@@ -1525,8 +1563,12 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
         let handler_timings: HandlerTimings = (0..handler_context.thread_count)
             .map(|_| CachePadded::default())
             .collect();
-        let (mut runnable_task_sender, runnable_task_receiver) =
-            chained_channel::unbounded::<Task, SchedulingContext>(context);
+        // Each runnable task carries, when it was unblocked by a completion, that predecessor's
+        // stamps for `agave_scheduler_blocked_wait_split_us` (metrics only).
+        let (mut runnable_task_sender, runnable_task_receiver) = chained_channel::unbounded::<
+            (Task, Option<PredecessorHandoff>),
+            SchedulingContext,
+        >(context);
         // Create two handler-to-scheduler channels to prioritize the finishing of blocked tasks,
         // because it is more likely that a blocked task will have more blocked tasks behind it,
         // which should be scheduled while minimizing the delay to clear buffered linearized runs
@@ -1633,12 +1675,14 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                                 let Ok(executed_task) = handler_result else {
                                     break 'nonaborted_main_loop;
                                 };
+                                let had_unblocked_task = state_machine.has_unblocked_task();
                                 state_machine.deschedule_task(&executed_task.task);
                                 let task_result =
                                     Self::dispatch_unblocked_then_check_block_cost_limits(
                                         &mut state_machine,
                                         &runnable_task_sender,
                                         &executed_task,
+                                        had_unblocked_task,
                                         &session_bank,
                                     );
 
@@ -1654,7 +1698,7 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                                 let task = state_machine
                                     .schedule_next_unblocked_task()
                                     .expect("unblocked task");
-                                runnable_task_sender.send_payload(task).unwrap();
+                                runnable_task_sender.send_payload((task, None)).unwrap();
                             }
                             SchedulerInput::NewTask(message) => {
                                 assert!(!session_ending);
@@ -1667,7 +1711,9 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                                         if let Some(task) = state_machine
                                             .schedule_or_buffer_task(task, session_ending)
                                         {
-                                            runnable_task_sender.send_aux_payload(task).unwrap();
+                                            runnable_task_sender
+                                                .send_aux_payload((task, None))
+                                                .unwrap();
                                         } else {
                                             sleepless_testing::at(
                                                 CheckPoint::BufferedOrDroppedTask(task_id),
@@ -1857,12 +1903,12 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                     // `blocked`: the task came through the main runnable channel, which only
                     // carries tasks the scheduler buffered behind account-lock conflicts
                     // (schedule_next_unblocked_task); never-blocked ones come through aux.
-                    let (task, sender, blocked) = match runnable_task_receiver.recv() {
-                        Ok(chained_channel::Received::Primary(task)) => {
-                            (task, &finished_blocked_task_sender, true)
+                    let ((task, handoff), sender, blocked) = match runnable_task_receiver.recv() {
+                        Ok(chained_channel::Received::Primary(payload)) => {
+                            (payload, &finished_blocked_task_sender, true)
                         }
-                        Ok(chained_channel::Received::Auxiliary(task)) => {
-                            (task, &finished_idle_task_sender, false)
+                        Ok(chained_channel::Received::Auxiliary(payload)) => {
+                            (payload, &finished_idle_task_sender, false)
                         }
                         Err(RecvError) => break,
                     };
@@ -1884,13 +1930,23 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                         }
                     }
                     solana_metrics::pipeline_latency::TX_PIPELINE_LATENCY
-                        .mark_tx_exec_started(signature_bytes(task.transaction()), blocked);
-                    let executed_task = Self::execute_task_with_handler(
+                        .mark_tx_exec_started_with_handoff(
+                            signature_bytes(task.transaction()),
+                            blocked,
+                            handoff,
+                        );
+                    // Drop any stale commit stamp (e.g. from a task that failed before its
+                    // commit) so only this task's commit is read below.
+                    let _ = solana_metrics::pipeline_latency::take_committed_on_this_thread();
+                    let mut executed_task = Self::execute_task_with_handler(
                         runnable_task_receiver.context(),
                         task,
                         &handler_context,
                         &handler_timings[thread_index],
                     );
+                    executed_task.committed =
+                        solana_metrics::pipeline_latency::take_committed_on_this_thread();
+                    executed_task.handed_back = Some(Instant::now());
                     if sender.send(Ok(executed_task)).is_err() {
                         warn!("handler_thread: scheduler thread aborted...");
                         break;
