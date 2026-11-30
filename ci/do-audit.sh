@@ -215,7 +215,7 @@ default_cargo_audit_extra_args=(
   # URL:       https://rustsec.org/advisories/RUSTSEC-2026-0523
   # Solution:  Upgrade to >=0.11.19
   # Agave Ok:  upstream quinn-proto is only in Reqwest's disabled HTTP/3 deps. The active
-  # anza-quinn-proto 0.11.18-issue2860.1 lacks the fix, but Agave never accepts
+  # anza-quinn-proto 0.11.18-agave4.4.2 lacks the fix, but Agave never accepts
   # peer-initiated bidirectional streams (no accept_bi), so no streams are materialized.
   --ignore RUSTSEC-2026-0523
 
@@ -225,7 +225,7 @@ default_cargo_audit_extra_args=(
   # ID:        RUSTSEC-2026-0524
   # URL:       https://rustsec.org/advisories/RUSTSEC-2026-0524
   # Solution:  Upgrade to >=0.11.19
-  # Agave Ok:  active QUIC uses anza-quinn-proto 0.11.18-issue2860.1 with the fix.
+  # Agave Ok:  active QUIC uses anza-quinn-proto 0.11.18-agave4.4.2 with the fix.
   # Upstream quinn-proto remains only in Reqwest's disabled HTTP/3 dependencies.
   --ignore RUSTSEC-2026-0524
 
@@ -240,6 +240,26 @@ default_cargo_audit_extra_args=(
   # On macOS, agave-ledger-tool (dev-bins) links 0.5.14 via solana-core but never opens a
   # QUIC socket.
   --ignore RUSTSEC-2026-0538
+
+  # Crate:     libz-sys
+  # Version:   1.1.25 (dev-bins)
+  # Title:     libs-sys: heap buffer overflow
+  # Date:      2026-11-11
+  # ID:        RUSTSEC-2026-0544
+  # URL:       https://rustsec.org/advisories/RUSTSEC-2026-0544
+  # Solution:  Upgrade to >=1.1.33
+  # Agave Ok:  optional rocksdb zlib dep, not built; the bug is in the gzFile API rocksdb never calls.
+  --ignore RUSTSEC-2026-0544
+
+  # Crate:     url
+  # Version:   2.5.8 (1.7.2 via jsonrpc-client-transports)
+  # Title:     Stack overflow in `Url::origin()` on nested `blob:` URLs
+  # Date:      2026-11-22
+  # ID:        RUSTSEC-2026-0592
+  # URL:       https://rustsec.org/advisories/RUSTSEC-2026-0592
+  # Solution:  Upgrade to >=2.5.9
+  # Agave Ok:  Agave never calls `Url::origin` or `url::quirks::origin` (clippy disallows them).
+  --ignore RUSTSEC-2026-0592
 )
 
 xtask_cargo_audit_extra_args=(
@@ -296,6 +316,17 @@ xtask_cargo_audit_extra_args=(
   # Agave Ok:  only in xtask's lockfile as an optional dep of Reqwest's HTTP/3 feature, which
   # xtask does not enable, so upstream Quinn and quinn-udp are never built.
   --ignore RUSTSEC-2026-0538
+
+  # Crate:     url
+  # Version:   2.5.8
+  # Title:     Stack overflow in `Url::origin()` on nested `blob:` URLs
+  # Date:      2026-11-22
+  # ID:        RUSTSEC-2026-0592
+  # URL:       https://rustsec.org/advisories/RUSTSEC-2026-0592
+  # Solution:  Upgrade to >=2.5.9
+  # Agave Ok:  only octocrab and reqwest use url in xtask, and neither calls `Url::origin`
+  # or `url::quirks::origin`. xtask doesn't call them either.
+  --ignore RUSTSEC-2026-0592
 )
 
 lock_files="$(git ls-files ':**Cargo.lock')"
