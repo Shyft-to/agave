@@ -301,9 +301,8 @@ pub static END_TO_END_DURATION_US: LazyLock<HistogramVec> = LazyLock::new(|| {
 /// Decomposes `agave_end_to_end_duration_us{path="tx_pipeline"}` into
 /// consecutive, non-overlapping segments, labeled by `segment`. They are
 /// observed per transaction from the SAME start instant and chained
-/// timestamps, so for any transaction the segments observed for it (eight,
-/// or five with the fallback below) sum exactly to that transaction's
-/// `tx_pipeline` value (up to per-segment microsecond
+/// timestamps, so for any transaction the five segment values sum exactly to
+/// that transaction's `tx_pipeline` value (up to per-segment microsecond
 /// truncation). Because of that, compare MEANS, not percentiles, when
 /// checking that they add up: `rate(..._sum)/rate(..._count)` per segment
 /// should sum to the same expression on `path="tx_pipeline"` (percentiles
@@ -314,30 +313,12 @@ pub static END_TO_END_DURATION_US: LazyLock<HistogramVec> = LazyLock::new(|| {
 /// - `data_set_ready_to_replay_pickup`: sent -> `confirm_slot` consumed it
 ///   (replay loop wake-up, waiting for the bank to exist and the previous
 ///   data set to be processed).
-/// - `replay_pickup_to_scheduled`: consumed -> the replay thread sent the
-///   transaction's task to the unified scheduler
-///   (`PooledScheduler::schedule_execution`): replay-thread work before it
-///   (block-component checks, tick/hash validation, verification prep, and
-///   scheduling the data set's earlier transactions).
-/// - `scheduled_to_exec_start`: the scheduler queue -- channel transit, the
-///   scheduler thread, waiting for account locks held by earlier conflicting
-///   transactions, and waiting for a free handler thread. Split by cause in
-///   `SCHEDULER_QUEUE_WAIT_DURATION_US`.
-/// - `exec_start_to_executed`: a handler thread executing it (batch setup and
-///   SVM load-and-execute).
-/// - `executed_to_committed`: pre-commit check, commit, block cost check,
-///   vote/priority-fee bookkeeping, and queueing the tx-status batch.
+/// - `replay_pickup_to_committed`: consumed -> the transaction's batch was
+///   committed and queued for tx-status (scheduler dispatch, execution,
+///   commit).
 /// - `commit_to_status_dequeued`: tx-status channel wait.
 /// - `status_dequeued_to_notified`: tx-status service work before this
 ///   transaction's Geyser notification returned.
-///
-/// The four middle segments replaced `replay_pickup_to_committed` (consumed ->
-/// committed and queued for tx-status), which is still observed, INSTEAD of
-/// them, for a transaction missing any of their three stamps. That should be
-/// rare: a sustained nonzero `replay_pickup_to_committed` rate means a stamp
-/// is not being recorded. A few samples can also come from the same
-/// transaction replayed on two forks at once (the tracker is keyed by
-/// signature only, so the second fork's pickup resets the first's stamps).
 ///
 /// Only transactions for which the data-set-ready and tx-status checkpoints
 /// were recorded are observed here (live-replay path, data set starting on a
@@ -376,65 +357,6 @@ pub static EARLY_TX_PIPELINE_SEGMENT_DURATION_US: LazyLock<HistogramVec> = LazyL
         "Segments of the per-transaction tx_pipeline latency for transactions replayed early \
          (partial data-set replay), in microseconds",
         &["segment"],
-    )
-});
-
-/// Per transaction: the replay thread sending its task to the unified
-/// scheduler -> a handler thread starting to execute it (the same span as the
-/// `scheduled_to_exec_start` segment above), labeled by `task`:
-/// - `blocked`: the scheduler buffered the task because an earlier
-///   transaction held one of its account locks, and dispatched it once
-///   unblocked. Its wait includes the lock wait plus the handler wait after.
-/// - `unblocked`: the task got its locks when it reached the scheduler and was
-///   dispatched at once. Its wait is the channel transit plus waiting for a
-///   free handler thread (or for the scheduler thread itself).
-///
-/// The label comes from the channel the handler received the task on: in
-/// block verification the scheduler sends unblocked-later tasks on the
-/// runnable channel's main side and immediately runnable ones on its aux
-/// side (`schedule_next_unblocked_task` vs `schedule_or_buffer_task` in
-/// unified-scheduler-pool). Observed for every tracked transaction, including
-/// ones replayed early, so `_count` can exceed the segment's.
-///
-/// Reading it: `unblocked` waits large -> handler threads (or the scheduler
-/// thread) are saturated; `blocked` share and wait large while `unblocked`
-/// stays small -> account-lock conflicts (ordering); both small -> the wait
-/// is not in the scheduler.
-pub static SCHEDULER_QUEUE_WAIT_DURATION_US: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register_histogram_vec(
-        "agave_scheduler_queue_wait_duration_us",
-        "Unified scheduler queue wait per transaction, scheduled to execution start, by whether \
-         it was blocked on account locks, in microseconds",
-        &["task"],
-    )
-});
-
-/// Splits a BLOCKED transaction's `SCHEDULER_QUEUE_WAIT_DURATION_US` sample at
-/// the predecessor whose completion unblocked it (the last conflicting
-/// transaction ahead of it), labeled by `part`, in order:
-/// - `predecessor_running`: scheduled -> that predecessor's commit finished
-///   (it, and anything it waited for, was still running);
-/// - `post_commit`: -> the predecessor's handler handed its task back to the
-///   scheduler (block cost check, vote send, priority-fee cache update,
-///   building and sending the transaction-status batch: what an earlier
-///   hand-back would remove);
-/// - `return_hop`: -> the scheduler thread unblocked this transaction
-///   (handler -> scheduler channel, scheduler wake-up, `deschedule_task`);
-/// - `dispatch`: -> a handler thread started executing it (runnable channel,
-///   handler wake-up).
-///
-/// Each boundary is clamped to lie between the previous one and the
-/// execution start, starting from the transaction's own scheduled stamp, so
-/// for one transaction the four parts sum to its blocked queue wait (up to
-/// microsecond truncation, at most a few us). Observed only for tracked
-/// transactions whose predecessor's commit stamp was taken; compare `_count`
-/// with the blocked queue-wait `_count` for coverage.
-pub static SCHEDULER_BLOCKED_WAIT_SPLIT_US: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register_histogram_vec(
-        "agave_scheduler_blocked_wait_split_us",
-        "Blocked transaction's scheduler queue wait split at the predecessor that unblocked it, \
-         in microseconds",
-        &["part"],
     )
 });
 
@@ -633,117 +555,11 @@ pub static LIVE_REPLAY_ENTRIES_TOTAL: LazyLock<prometheus::IntCounterVec> = Lazy
 ///   completed data set did not start with exactly the entries that ran
 ///   early; the slot is marked dead -- must stay 0), and `tick_deferred` (a
 ///   chunk held a tick; the rest of that data set replays whole).
-///
-/// `decoder_stopped` is split by reason in `PARTIAL_DECODER_STOP_TOTAL`.
 pub static PARTIAL_DATA_SET_TOTAL: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
     crate::prometheus_metrics::register_int_counter_vec(
         "agave_partial_data_set_total",
         "Partial data-set replay events",
         &["event"],
-    )
-});
-
-/// Partial data-set replay: why a data set's decoder stopped, counted once per
-/// decoder where `PARTIAL_DATA_SET_TOTAL{event="decoder_stopped"}` is (so the
-/// reasons sum to it). Labeled by `reason`:
-/// - `last_entry`: everything but the data set's last entry was parsed (the
-///   normal finish; also single-entry data sets);
-/// - `tick`: a tick (nothing from it on is sent early);
-/// - `marker`: a block-marker data set spanning more than one shred (a
-///   one-shred marker never reaches the decoder);
-/// - `chain`: a shred of another version (merkle root mismatch within an FEC
-///   set, or an FEC set not chaining to the previous root);
-/// - `shred`: not the run's next data shred (wrong index, coding shred or
-///   unparseable shred variant, the data set's last shred). window_service
-///   only ever hands the decoder the
-///   cached shred at its next index and stops before a data set's last
-///   shred, so this should read ~0 in production;
-/// - `invalid`: unparseable shred fields (a missing chained merkle root counts
-///   here, not as `chain`), shred data, data-set header or entry header;
-/// - `overflow`: too much data without a complete transaction (only reachable
-///   on invalid data).
-pub static PARTIAL_DECODER_STOP_TOTAL: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
-    crate::prometheus_metrics::register_int_counter_vec(
-        "agave_partial_decoder_stop_total",
-        "Partial data-set replay decoders stopped, by reason",
-        &["reason"],
-    )
-});
-
-/// Partial data-set replay: one per completed data set (live-replay path),
-/// labeled by `outcome`, checked in this order:
-/// - `not_decoded`: the completed data set could not be decoded from memory
-///   (the `ReplayFromBlockstore` fallback), whether or not early chunks were
-///   sent for it (its transactions are unknown, so none are counted);
-/// - `marker`: a block marker (never early);
-/// - `early`: at least one early chunk was sent for it;
-///
-/// otherwise why none was:
-/// - `same_call`: none of its shreds was cached before the insert call that
-///   completed it;
-/// - `no_decoder`: some were, but it had no decoder (the previous data set's
-///   last shred was not cached yet, so its start was unknown);
-/// - `first_entry_tick` / `single_entry`: its decoder stopped at a tick at
-///   entry 0, or the data set has only one entry;
-/// - `stopped`: its decoder stopped for another reason (see
-///   `PARTIAL_DECODER_STOP_TOTAL`);
-/// - `gap`: its decoder was waiting for a missing shred while a later shred of
-///   the data set was already cached;
-/// - `incomplete_entry`: every cached shred was appended but the first entry
-///   was still incomplete.
-///
-/// Not counted: data sets of slots whose partial state is off (cleared and
-/// received again), whose blockstore meta was missing, or whose cached
-/// payloads were evicted. For coverage, compare the sum without
-/// `outcome="not_decoded"` with `agave_data_set_completions_total` (which
-/// doesn't count `ReplayFromBlockstore` data sets).
-pub static PARTIAL_DATA_SET_OUTCOME_TOTAL: LazyLock<prometheus::IntCounterVec> =
-    LazyLock::new(|| {
-        crate::prometheus_metrics::register_int_counter_vec(
-            "agave_partial_data_set_outcome_total",
-            "Completed data sets by whether an early chunk was sent for them, or why not",
-            &["outcome"],
-        )
-    });
-
-/// Partial data-set replay: transactions of each completed data set counted
-/// in `PARTIAL_DATA_SET_OUTCOME_TOTAL` (none for `marker`/`not_decoded`),
-/// labeled by `class`; for a data set the classes sum to its transactions:
-/// - `early`: in an entry sent early (not necessarily replayed early: a chunk
-///   can still be dropped as stale; ~99% are replayed);
-/// - `same_call` / `no_decoder`: the data set's outcome, for all its txs;
-/// - `last_entry`: the data set's last entry (never sent early), no tick
-///   before it;
-/// - `after_tick`: after the data set's first tick, not the last entry;
-/// - `last_entry_after_tick`: the last entry, after a tick (blocked by both
-///   rules);
-/// - `stopped`: before any tick, not reached because the decoder stopped for
-///   another reason (chain/shred/invalid/overflow, or marker when the decoder
-///   read a marker header but the completed data set decoded as entries);
-/// - `not_reached_gap`: before any tick, not the last entry, and the decoder was
-///   still waiting at a missing shred while a later shred of the data set had
-///   already arrived (out-of-order arrival, or a shred rebuilt by erasure
-///   recovery only in the completing call);
-/// - `not_reached_incomplete_entry`: likewise, but every shred that had
-///   arrived was appended; the rest of the data set arrived in the completing
-///   call;
-/// - `not_reached`: fallback for an unsent entry before the first tick when
-///   the decoder stopped at a tick or the last entry (only on inconsistent
-///   data; should stay 0).
-///
-/// `last_entry`, `after_tick` and `last_entry_after_tick` are by position
-/// only: the decoder never parses past a tick or into the last entry, so it is
-/// unknown whether those bytes had arrived before the completing call. They
-/// are upper bounds on what relaxing that rule could send early.
-/// `not_reached_incomplete_entry` is likewise an upper bound for sending
-/// partially received entries: it also covers whole entries whose shreds all
-/// arrived in the completing call, and entries reaching into the data set's
-/// last shred, which the decoder never appends.
-pub static PARTIAL_TXS_TOTAL: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
-    crate::prometheus_metrics::register_int_counter_vec(
-        "agave_partial_txs_total",
-        "Transactions of completed data sets by whether partial replay sent them early, or why not",
-        &["class"],
     )
 });
 
@@ -835,12 +651,5 @@ mod tests {
         PARTIAL_DATA_SET_TOTAL.with_label_values(&["chunk_sent"]);
         PARTIAL_DATA_SET_LEAD_US.observe(0.0);
         PARTIAL_DATA_SET_REPLAY_ENABLED.get();
-        PARTIAL_DECODER_STOP_TOTAL
-            .with_label_values(&["last_entry"])
-            .inc();
-        PARTIAL_DATA_SET_OUTCOME_TOTAL
-            .with_label_values(&["early"])
-            .inc();
-        PARTIAL_TXS_TOTAL.with_label_values(&["early"]).inc();
     }
 }

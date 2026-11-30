@@ -4859,20 +4859,9 @@ impl Bank {
         } else {
             Self::cancelled_load_and_execute_tx_batch(batch)
         };
-        let executed_at = std::time::Instant::now();
         solana_metrics::pipeline_metrics::REPLAY_STAGE_DURATION_US
             .with_label_values(&["execute"])
-            .observe(
-                executed_at
-                    .saturating_duration_since(execute_start)
-                    .as_micros() as f64,
-            );
-        // Ends the `exec_start_to_executed` tx_pipeline segment; a no-op for
-        // transactions the tracker doesn't know (everything but replay).
-        for transaction in batch.sanitized_transactions() {
-            solana_metrics::pipeline_latency::TX_PIPELINE_LATENCY
-                .mark_tx_executed((*transaction.signature()).into(), executed_at);
-        }
+            .observe(execute_start.elapsed().as_micros() as f64);
         execute_timings_before.observe_deltas(&ExecuteTimingsSnapshot::capture(timings));
 
         if let Some(pre_commit_callback) = pre_commit_callback {
@@ -4890,17 +4879,9 @@ impl Bank {
         } else {
             Self::create_commit_results(processing_results)
         };
-        let committed_at = std::time::Instant::now();
         solana_metrics::pipeline_metrics::REPLAY_STAGE_DURATION_US
             .with_label_values(&["commit"])
-            .observe(
-                committed_at
-                    .saturating_duration_since(commit_start)
-                    .as_micros() as f64,
-            );
-        // Read back by the unified scheduler handler on this same thread
-        // (`agave_scheduler_blocked_wait_split_us`).
-        solana_metrics::pipeline_latency::set_committed_on_this_thread(committed_at);
+            .observe(commit_start.elapsed().as_micros() as f64);
         drop(execution_guard);
         Ok((commit_results, balance_collector))
     }

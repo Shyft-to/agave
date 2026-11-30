@@ -9,10 +9,10 @@
 use {
     crate::pipeline_metrics::{
         EARLY_TX_PIPELINE_SEGMENT_DURATION_US, END_TO_END_DURATION_US,
-        SCHEDULER_BLOCKED_WAIT_SPLIT_US, TX_PIPELINE_SEGMENT_DURATION_US,
+        TX_PIPELINE_SEGMENT_DURATION_US,
     },
     dashmap::DashMap,
-    prometheus::{Histogram, HistogramVec},
+    prometheus::HistogramVec,
     std::{
         sync::{
             LazyLock,
@@ -21,19 +21,6 @@ use {
         time::Instant,
     },
 };
-
-/// `SCHEDULER_BLOCKED_WAIT_SPLIT_US` children in telescoping order, resolved
-/// once: they are observed on the handler thread right before execution, so
-/// per-call label lookups would delay the next transaction in a conflict chain.
-static BLOCKED_WAIT_SPLIT_PARTS: LazyLock<[Histogram; 4]> = LazyLock::new(|| {
-    [
-        "predecessor_running",
-        "post_commit",
-        "return_hop",
-        "dispatch",
-    ]
-    .map(|part| SCHEDULER_BLOCKED_WAIT_SPLIT_US.with_label_values(&[part]))
-});
 
 /// Tracked start timestamps for slots more than this many slots behind the
 /// highest slot seen are dropped, so forks/dead slots don't leak memory.
@@ -371,12 +358,6 @@ struct TxCheckpoints {
     start: Instant,
     ready: Option<Instant>,
     picked_up: Instant,
-    /// Replay thread handed the transaction's task to the unified scheduler.
-    scheduled: Option<Instant>,
-    /// A unified-scheduler handler thread started executing it.
-    exec_start: Option<Instant>,
-    /// SVM load-and-execute finished (before the pre-commit check and commit).
-    executed: Option<Instant>,
     enqueued: Option<Instant>,
     dequeued: Option<Instant>,
     /// Replayed early from a partial chunk (`ready` is the chunk's send
@@ -474,9 +455,6 @@ impl TxPipelineLatencyTracker {
                     start: *start,
                     ready,
                     picked_up: Instant::now(),
-                    scheduled: None,
-                    exec_start: None,
-                    executed: None,
                     enqueued: None,
                     dequeued: None,
                     early: false,
@@ -545,9 +523,6 @@ impl TxPipelineLatencyTracker {
                 start,
                 ready,
                 picked_up: Instant::now(),
-                scheduled: None,
-                exec_start: None,
-                executed: None,
                 enqueued: None,
                 dequeued: None,
                 early: true,
@@ -564,78 +539,6 @@ impl TxPipelineLatencyTracker {
             .map(|checkpoints| (checkpoints.ready, checkpoints.early))
     }
 
-    /// Called on the replay thread right before the transaction's task is
-    /// sent to the unified scheduler (`PooledScheduler::schedule_execution`).
-    /// A no-op for untracked signatures.
-    pub fn mark_tx_scheduled(&self, signature: [u8; 64]) {
-        if let Some(mut checkpoints) = self.tx_started.get_mut(&signature) {
-            checkpoints.scheduled = Some(Instant::now());
-        }
-    }
-
-    /// Called on a unified-scheduler handler thread right before it executes
-    /// the transaction. `blocked` is whether the scheduler had buffered the
-    /// task behind an account-lock conflict (it arrived on the handlers'
-    /// blocked-task channel) rather than dispatching it as soon as it was
-    /// scheduled. Also observes `SCHEDULER_QUEUE_WAIT_DURATION_US` for it when
-    /// `mark_tx_scheduled` was recorded. A no-op for untracked signatures.
-    pub fn mark_tx_exec_started(&self, signature: [u8; 64], blocked: bool) {
-        self.mark_tx_exec_started_with_handoff(signature, blocked, None);
-    }
-
-    /// Like `mark_tx_exec_started`, plus, for a blocked transaction whose
-    /// unblocking predecessor's stamps arrived with it (`handoff`), observes
-    /// `SCHEDULER_BLOCKED_WAIT_SPLIT_US`: the queue wait split into
-    /// `predecessor_running`, `post_commit`, `return_hop` and `dispatch`,
-    /// each boundary clamped between the previous one and this execution
-    /// start, so the parts telescope to the queue-wait sample observed here.
-    pub fn mark_tx_exec_started_with_handoff(
-        &self,
-        signature: [u8; 64],
-        blocked: bool,
-        handoff: Option<PredecessorHandoff>,
-    ) {
-        let Some(mut checkpoints) = self.tx_started.get_mut(&signature) else {
-            return;
-        };
-        let now = Instant::now();
-        checkpoints.exec_start = Some(now);
-        let scheduled = checkpoints.scheduled;
-        // Never hold this guard while observing or touching other entries.
-        drop(checkpoints);
-        let Some(scheduled) = scheduled else {
-            return;
-        };
-        crate::pipeline_metrics::SCHEDULER_QUEUE_WAIT_DURATION_US
-            .with_label_values(&[if blocked { "blocked" } else { "unblocked" }])
-            .observe(now.saturating_duration_since(scheduled).as_micros() as f64);
-        if blocked
-            && let Some(handoff) = handoff
-            && let Some(committed) = handoff.committed
-        {
-            let mut previous = scheduled;
-            for (histogram, at) in BLOCKED_WAIT_SPLIT_PARTS.iter().zip([
-                committed,
-                handoff.handed_back,
-                handoff.unblocked,
-                now,
-            ]) {
-                let at = at.max(previous).min(now);
-                histogram.observe(at.saturating_duration_since(previous).as_micros() as f64);
-                previous = at;
-            }
-        }
-    }
-
-    /// Called right after the SVM finished loading and executing the batch
-    /// holding this transaction (`executed_at`), before its commit. A no-op
-    /// for untracked signatures.
-    pub fn mark_tx_executed(&self, signature: [u8; 64], executed_at: Instant) {
-        if let Some(mut checkpoints) = self.tx_started.get_mut(&signature) {
-            checkpoints.executed = Some(executed_at);
-        }
-    }
-
     /// Called by the tx-status service when it dequeues the batch holding
     /// this transaction. `enqueued_at` is when the batch was committed and
     /// queued. A no-op for untracked signatures.
@@ -649,12 +552,8 @@ impl TxPipelineLatencyTracker {
     /// Observes `agave_end_to_end_duration_us{path="tx_pipeline"}` if a
     /// start was recorded for this signature, plus the per-segment
     /// breakdown when the `ready`, `enqueued` and `dequeued` checkpoints were
-    /// recorded, and removes the entry. The replay part (pickup -> committed)
-    /// is split into four segments when `scheduled`, `exec_start` and
-    /// `executed` were all recorded; otherwise it is observed whole as
-    /// `replay_pickup_to_committed`, so a missing stamp shows up as that
-    /// segment's count instead of silently dropping the breakdown. Either way
-    /// the segments observed for one transaction sum to its `tx_pipeline`.
+    /// recorded, and removes the entry. The segments observed for one
+    /// transaction sum to its `tx_pipeline`.
     /// A transaction that never reaches this (e.g. dropped before commit) is
     /// cleaned up later by age-based pruning instead, bounding memory.
     pub fn mark_tx_notified(&self, signature: [u8; 64]) {
@@ -683,18 +582,7 @@ impl TxPipelineLatencyTracker {
         let picked_up = checkpoints.picked_up;
         observe("fetch_to_data_set_ready", checkpoints.start, ready);
         observe("data_set_ready_to_replay_pickup", ready, picked_up);
-        if let (Some(scheduled), Some(exec_start), Some(executed)) = (
-            checkpoints.scheduled,
-            checkpoints.exec_start,
-            checkpoints.executed,
-        ) {
-            observe("replay_pickup_to_scheduled", picked_up, scheduled);
-            observe("scheduled_to_exec_start", scheduled, exec_start);
-            observe("exec_start_to_executed", exec_start, executed);
-            observe("executed_to_committed", executed, enqueued);
-        } else {
-            observe("replay_pickup_to_committed", picked_up, enqueued);
-        }
+        observe("replay_pickup_to_committed", picked_up, enqueued);
         observe("commit_to_status_dequeued", enqueued, dequeued);
         observe("status_dequeued_to_notified", dequeued, now);
     }
@@ -719,37 +607,6 @@ impl TxPipelineLatencyTracker {
 pub static TX_PIPELINE_LATENCY: LazyLock<TxPipelineLatencyTracker> =
     LazyLock::new(TxPipelineLatencyTracker::new);
 
-/// Stamps of the transaction that just unblocked a blocked one, carried by
-/// the unified scheduler from the predecessor's completion to the blocked
-/// transaction's handler (see `SCHEDULER_BLOCKED_WAIT_SPLIT_US`).
-#[derive(Clone, Copy, Debug)]
-pub struct PredecessorHandoff {
-    /// The predecessor's commit finished (`None` if not stamped).
-    pub committed: Option<Instant>,
-    /// The predecessor's handler sent its task back to the scheduler.
-    pub handed_back: Instant,
-    /// The scheduler thread unblocked the successor.
-    pub unblocked: Instant,
-}
-
-thread_local! {
-    static COMMITTED_ON_THIS_THREAD: std::cell::Cell<Option<Instant>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// Records when the batch being executed on this thread finished its commit.
-/// Set by the bank's execute-and-commit path, read back by the unified
-/// scheduler handler on the same thread right after execution, so it never
-/// races with the tracker entry being removed elsewhere.
-pub fn set_committed_on_this_thread(at: Instant) {
-    COMMITTED_ON_THIS_THREAD.with(|committed| committed.set(Some(at)));
-}
-
-/// Takes (and clears) the commit instant recorded on this thread.
-pub fn take_committed_on_this_thread() -> Option<Instant> {
-    COMMITTED_ON_THIS_THREAD.with(|committed| committed.take())
-}
-
 #[cfg(test)]
 mod test {
     use {super::*, std::sync::Mutex};
@@ -760,8 +617,7 @@ mod test {
     static PARENT_FROZEN_SPLIT_LOCK: Mutex<()> = Mutex::new(());
 
     /// Serializes the tests that count samples they add to the global
-    /// `TX_PIPELINE_SEGMENT_DURATION_US` / `EARLY_TX_PIPELINE_SEGMENT_DURATION_US`
-    /// / `SCHEDULER_QUEUE_WAIT_DURATION_US`.
+    /// `TX_PIPELINE_SEGMENT_DURATION_US` / `EARLY_TX_PIPELINE_SEGMENT_DURATION_US`.
     static TX_PIPELINE_SEGMENT_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
@@ -954,15 +810,11 @@ mod test {
         let segment_names = [
             "fetch_to_data_set_ready",
             "data_set_ready_to_replay_pickup",
-            "replay_pickup_to_scheduled",
-            "scheduled_to_exec_start",
-            "exec_start_to_executed",
-            "executed_to_committed",
+            "replay_pickup_to_committed",
             "commit_to_status_dequeued",
             "status_dequeued_to_notified",
         ];
         let before = read_segments(&segment_names);
-        let whole_before = read_segments(&["replay_pickup_to_committed"]);
 
         let tracker = TxPipelineLatencyTracker::new();
         let begin = Instant::now();
@@ -971,12 +823,6 @@ mod test {
         tracker.mark_data_set_ready(9, 300);
         sleep(Duration::from_millis(2));
         tracker.mark_tx_data_set([7u8; 64], 9, 300);
-        sleep(Duration::from_millis(2));
-        tracker.mark_tx_scheduled([7u8; 64]);
-        sleep(Duration::from_millis(2));
-        tracker.mark_tx_exec_started([7u8; 64], false);
-        sleep(Duration::from_millis(2));
-        tracker.mark_tx_executed([7u8; 64], Instant::now());
         sleep(Duration::from_millis(2));
         let enqueued_at = Instant::now();
         sleep(Duration::from_millis(2));
@@ -996,44 +842,8 @@ mod test {
         // The segments telescope: together they cover the whole span (minus
         // per-segment microsecond truncation).
         assert!(
-            (16_000.0..=elapsed_us).contains(&total),
+            (10_000.0..=elapsed_us).contains(&total),
             "{total} vs {elapsed_us}"
-        );
-        // The unsplit replay segment is not observed when the split is.
-        assert_eq!(read_segments(&["replay_pickup_to_committed"]), whole_before);
-    }
-
-    #[test]
-    fn test_tx_pipeline_missing_scheduler_stamps_fall_back_to_whole_segment() {
-        let _lock = TX_PIPELINE_SEGMENT_LOCK.lock().unwrap();
-        let split = [
-            "replay_pickup_to_scheduled",
-            "scheduled_to_exec_start",
-            "exec_start_to_executed",
-            "executed_to_committed",
-        ];
-        let split_before = read_segments(&split);
-        let whole_before = read_segments(&["replay_pickup_to_committed"])[0].0;
-        let other_before = read_segments(&["commit_to_status_dequeued"])[0].0;
-
-        let tracker = TxPipelineLatencyTracker::new();
-        tracker.mark_data_set_started(13, 0);
-        tracker.mark_data_set_ready(13, 0);
-        tracker.mark_tx_data_set([8u8; 64], 13, 0);
-        // Scheduled and executed, but the exec-start stamp is missing.
-        tracker.mark_tx_scheduled([8u8; 64]);
-        tracker.mark_tx_executed([8u8; 64], Instant::now());
-        tracker.mark_tx_status_received([8u8; 64], Instant::now());
-        tracker.mark_tx_notified([8u8; 64]);
-
-        assert_eq!(read_segments(&split), split_before);
-        assert_eq!(
-            read_segments(&["replay_pickup_to_committed"])[0].0 - whole_before,
-            1
-        );
-        assert_eq!(
-            read_segments(&["commit_to_status_dequeued"])[0].0 - other_before,
-            1
         );
     }
 
@@ -1081,10 +891,7 @@ mod test {
         let segment_names = [
             "fetch_to_data_set_ready",
             "data_set_ready_to_replay_pickup",
-            "replay_pickup_to_scheduled",
-            "scheduled_to_exec_start",
-            "exec_start_to_executed",
-            "executed_to_committed",
+            "replay_pickup_to_committed",
             "commit_to_status_dequeued",
             "status_dequeued_to_notified",
         ];
@@ -1105,9 +912,6 @@ mod test {
         tracker.mark_data_set_started(16, 0);
         tracker.mark_data_set_chunk_ready(16, 0, 0, Instant::now());
         tracker.mark_tx_early([27u8; 64], 16, 0, 1);
-        tracker.mark_tx_scheduled([27u8; 64]);
-        tracker.mark_tx_exec_started([27u8; 64], false);
-        tracker.mark_tx_executed([27u8; 64], Instant::now());
         tracker.mark_tx_status_received([27u8; 64], Instant::now());
         tracker.mark_tx_notified([27u8; 64]);
 
@@ -1115,169 +919,6 @@ mod test {
             assert_eq!(after - before, 1);
         }
         assert_eq!(read_segments(&segment_names), whole_before);
-    }
-
-    #[test]
-    fn test_scheduler_queue_wait_labels() {
-        use std::{thread::sleep, time::Duration};
-        let _lock = TX_PIPELINE_SEGMENT_LOCK.lock().unwrap();
-        let wait = &crate::pipeline_metrics::SCHEDULER_QUEUE_WAIT_DURATION_US;
-        let read = |task: &str| {
-            let h = wait.with_label_values(&[task]);
-            (h.get_sample_count(), h.get_sample_sum())
-        };
-        let (blocked_count, blocked_sum) = read("blocked");
-        let (unblocked_count, _) = read("unblocked");
-
-        let tracker = TxPipelineLatencyTracker::new();
-        tracker.mark_data_set_started(14, 0);
-        tracker.mark_tx_data_set([9u8; 64], 14, 0);
-        tracker.mark_tx_data_set([10u8; 64], 14, 0);
-        tracker.mark_tx_scheduled([9u8; 64]);
-        sleep(Duration::from_millis(2));
-        tracker.mark_tx_exec_started([9u8; 64], true);
-        // Not scheduled: no queue-wait sample.
-        tracker.mark_tx_exec_started([10u8; 64], false);
-        // Untracked signature: no-op.
-        tracker.mark_tx_exec_started([11u8; 64], false);
-
-        let (blocked_count_after, blocked_sum_after) = read("blocked");
-        assert_eq!(blocked_count_after - blocked_count, 1);
-        assert!(blocked_sum_after - blocked_sum >= 2_000.0);
-        assert_eq!(read("unblocked").0, unblocked_count);
-        let not_scheduled = tracker.tx_started.get(&[10u8; 64]).unwrap();
-        assert!(not_scheduled.exec_start.is_some());
-        drop(not_scheduled);
-        assert!(!tracker.tx_started.contains_key(&[11u8; 64]));
-    }
-
-    const BLOCKED_SPLIT_PARTS: [&str; 4] = [
-        "predecessor_running",
-        "post_commit",
-        "return_hop",
-        "dispatch",
-    ];
-
-    fn read_blocked_split() -> Vec<(u64, f64)> {
-        BLOCKED_SPLIT_PARTS
-            .iter()
-            .map(|part| {
-                let h = crate::pipeline_metrics::SCHEDULER_BLOCKED_WAIT_SPLIT_US
-                    .with_label_values(&[part]);
-                (h.get_sample_count(), h.get_sample_sum())
-            })
-            .collect()
-    }
-
-    fn read_blocked_wait() -> (u64, f64) {
-        let h = crate::pipeline_metrics::SCHEDULER_QUEUE_WAIT_DURATION_US
-            .with_label_values(&["blocked"]);
-        (h.get_sample_count(), h.get_sample_sum())
-    }
-
-    #[test]
-    fn test_blocked_wait_split_telescopes_to_the_queue_wait() {
-        use std::{thread::sleep, time::Duration};
-        let _lock = TX_PIPELINE_SEGMENT_LOCK.lock().unwrap();
-        let split_before = read_blocked_split();
-        let (wait_count_before, wait_sum_before) = read_blocked_wait();
-
-        let tracker = TxPipelineLatencyTracker::new();
-        tracker.mark_data_set_started(17, 0);
-        tracker.mark_tx_data_set([30u8; 64], 17, 0);
-        tracker.mark_tx_scheduled([30u8; 64]);
-        sleep(Duration::from_millis(2));
-        let committed = Instant::now();
-        sleep(Duration::from_millis(2));
-        let handed_back = Instant::now();
-        sleep(Duration::from_millis(2));
-        let unblocked = Instant::now();
-        sleep(Duration::from_millis(2));
-        tracker.mark_tx_exec_started_with_handoff(
-            [30u8; 64],
-            true,
-            Some(PredecessorHandoff {
-                committed: Some(committed),
-                handed_back,
-                unblocked,
-            }),
-        );
-
-        let split_after = read_blocked_split();
-        let mut split_total = 0.0;
-        for ((count_before, sum_before), (count_after, sum_after)) in
-            split_before.iter().zip(&split_after)
-        {
-            assert_eq!(count_after - count_before, 1);
-            let delta = sum_after - sum_before;
-            assert!(delta >= 2_000.0, "each part spans a 2ms sleep: {delta}");
-            split_total += delta;
-        }
-        let (wait_count_after, wait_sum_after) = read_blocked_wait();
-        assert_eq!(wait_count_after - wait_count_before, 1);
-        let wait = wait_sum_after - wait_sum_before;
-        // Same end instant; only per-part microsecond truncation differs.
-        assert!((wait - split_total).abs() <= 4.0, "{split_total} vs {wait}");
-    }
-
-    #[test]
-    fn test_blocked_wait_split_clamps_and_skips() {
-        let _lock = TX_PIPELINE_SEGMENT_LOCK.lock().unwrap();
-        let tracker = TxPipelineLatencyTracker::new();
-        tracker.mark_data_set_started(18, 0);
-        for signature in [[31u8; 64], [32u8; 64], [33u8; 64], [34u8; 64]] {
-            tracker.mark_tx_data_set(signature, 18, 0);
-        }
-        // Predecessor stamps older than this tx's own scheduled stamp: all
-        // but the last part are clamped to 0, and the parts still telescope.
-        let stale = Instant::now();
-        let handoff = PredecessorHandoff {
-            committed: Some(stale),
-            handed_back: stale,
-            unblocked: stale,
-        };
-        tracker.mark_tx_scheduled([31u8; 64]);
-        let before = read_blocked_split();
-        tracker.mark_tx_exec_started_with_handoff([31u8; 64], true, Some(handoff));
-        let after = read_blocked_split();
-        for (part, (before, after)) in BLOCKED_SPLIT_PARTS.iter().zip(before.iter().zip(&after)) {
-            assert_eq!(after.0 - before.0, 1, "{part}");
-            if *part != "dispatch" {
-                assert_eq!(after.1 - before.1, 0.0, "{part} clamped to 0");
-            }
-        }
-
-        // No split: not blocked, no handoff, or no predecessor commit stamp.
-        let before = read_blocked_split();
-        tracker.mark_tx_scheduled([32u8; 64]);
-        tracker.mark_tx_exec_started_with_handoff([32u8; 64], false, Some(handoff));
-        tracker.mark_tx_scheduled([33u8; 64]);
-        tracker.mark_tx_exec_started_with_handoff([33u8; 64], true, None);
-        tracker.mark_tx_scheduled([34u8; 64]);
-        tracker.mark_tx_exec_started_with_handoff(
-            [34u8; 64],
-            true,
-            Some(PredecessorHandoff {
-                committed: None,
-                ..handoff
-            }),
-        );
-        assert_eq!(read_blocked_split(), before);
-    }
-
-    #[test]
-    fn test_committed_on_this_thread_is_taken_once() {
-        assert_eq!(take_committed_on_this_thread(), None);
-        let at = Instant::now();
-        set_committed_on_this_thread(at);
-        assert_eq!(take_committed_on_this_thread(), Some(at));
-        assert_eq!(take_committed_on_this_thread(), None);
-        // Thread-local: another thread doesn't see it.
-        set_committed_on_this_thread(at);
-        std::thread::spawn(|| assert_eq!(take_committed_on_this_thread(), None))
-            .join()
-            .unwrap();
-        assert_eq!(take_committed_on_this_thread(), Some(at));
     }
 
     #[test]
