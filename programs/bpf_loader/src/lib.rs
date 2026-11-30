@@ -1389,6 +1389,42 @@ mod tests {
         );
     }
 
+    /// One real VM execution through `vm::execute` returns exactly one stack
+    /// and one heap to the thread's VM memory pool, and both are counted (with
+    /// time) in the thread's reset metrics. Not under Shuttle: the harness is
+    /// called directly here, outside a Shuttle scheduler.
+    #[cfg(not(feature = "shuttle-test"))]
+    #[test]
+    fn test_execute_records_vm_memory_resets() {
+        use solana_program_runtime::mem_pool::thread_vm_memory_reset_metrics;
+
+        let loader_id = bpf_loader::id();
+        let program_id = Pubkey::new_unique();
+        let program_account =
+            load_program_account_from_elf(&loader_id, "test_elfs/out/sbpfv3_return_ok.so");
+
+        let before = thread_vm_memory_reset_metrics().unwrap();
+        mock_process_instruction_with_feature_set(
+            &program_id,
+            &[],
+            vec![(program_id, program_account)],
+            Vec::new(),
+            Ok(()),
+            Entrypoint::register,
+            |invoke_context| {
+                test_utils::load_all_invoked_programs(invoke_context);
+            },
+            |_invoke_context| {},
+            &SVMFeatureSet::all_enabled(),
+        );
+        let after = thread_vm_memory_reset_metrics().unwrap();
+
+        assert_eq!(after.stacks_reset, before.stacks_reset.saturating_add(1));
+        assert_eq!(after.heaps_reset, before.heaps_reset.saturating_add(1));
+        // The whole 256 KiB stack is zeroed, which takes well over one tick.
+        assert!(after.stack_reset_ns > before.stack_reset_ns);
+    }
+
     #[test]
     fn test_bpf_loader_serialize_unaligned() {
         let loader_id = bpf_loader_deprecated::id();

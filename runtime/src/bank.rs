@@ -7568,6 +7568,11 @@ struct ExecuteTimingsSnapshot {
     detail_load_elf: u64,
     detail_verify_code: u64,
     detail_jit_compile: u64,
+    /// This thread's VM memory pool reset counters. The SVM executes a batch
+    /// on the calling thread, so the before/after delta is this call's resets.
+    /// `None` if the thread-local could not be read (not expected: it is a
+    /// const-initialized `Cell` without a destructor).
+    vm_memory: Option<solana_program_runtime::mem_pool::VmMemoryResetMetrics>,
 }
 
 impl ExecuteTimingsSnapshot {
@@ -7594,6 +7599,7 @@ impl ExecuteTimingsSnapshot {
             detail_load_elf: timings.details.create_executor_load_elf_us.0,
             detail_verify_code: timings.details.create_executor_verify_code_us.0,
             detail_jit_compile: timings.details.create_executor_jit_compile_us.0,
+            vm_memory: solana_program_runtime::mem_pool::thread_vm_memory_reset_metrics(),
         }
     }
 
@@ -7664,5 +7670,36 @@ impl ExecuteTimingsSnapshot {
         detail
             .with_label_values(&["create_executor_jit_compile"])
             .observe((after.detail_jit_compile - self.detail_jit_compile) as f64);
+
+        if let Some(deltas) = self.vm_memory_deltas(after) {
+            detail
+                .with_label_values(&["vm_stack_reset"])
+                .observe(deltas.stack_reset_us);
+            detail
+                .with_label_values(&["vm_heap_reset"])
+                .observe(deltas.heap_reset_us);
+            solana_metrics::pipeline_metrics::EXECUTE_VM_CALLS_TOTAL.inc_by(deltas.vm_calls);
+        }
     }
+
+    /// The VM memory pool reset deltas between `self` and `after`, or `None`
+    /// if either snapshot could not read the thread-local counters.
+    fn vm_memory_deltas(&self, after: &Self) -> Option<VmMemoryDeltas> {
+        let (before, after) = (self.vm_memory?, after.vm_memory?);
+        Some(VmMemoryDeltas {
+            stack_reset_us: after.stack_reset_ns.saturating_sub(before.stack_reset_ns) as f64
+                / 1_000.0,
+            heap_reset_us: after.heap_reset_ns.saturating_sub(before.heap_reset_ns) as f64
+                / 1_000.0,
+            vm_calls: after.stacks_reset.saturating_sub(before.stacks_reset),
+        })
+    }
+}
+
+/// What one `ExecuteTimingsSnapshot` delta reports from the VM memory pool.
+#[derive(Debug, PartialEq)]
+struct VmMemoryDeltas {
+    stack_reset_us: f64,
+    heap_reset_us: f64,
+    vm_calls: u64,
 }

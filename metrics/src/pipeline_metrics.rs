@@ -185,11 +185,37 @@ pub static EXECUTE_PHASE_DURATION_US: LazyLock<HistogramVec> = LazyLock::new(|| 
 /// `create_executor_register_syscalls`, `create_executor_load_elf`,
 /// `create_executor_verify_code`, `create_executor_jit_compile`. Also reuses
 /// Solana's own `ExecuteDetailsTimings` cumulative counters.
+///
+/// Two more phases come from the VM memory pool's per-thread counters
+/// (`solana_program_runtime::mem_pool::VmMemoryResetMetrics`):
+/// `vm_stack_reset` and `vm_heap_reset`, the time spent returning each VM
+/// execution's stack (the whole stack is zeroed) and heap (its mapped part)
+/// to the pool. Both run inside the `execute_inner` span, so they are part of
+/// it. `execute_inner` is truncated to whole microseconds per VM call while
+/// these are summed in nanoseconds and divided once, so for batches of many
+/// tiny CPI calls they can come close to, or slightly exceed, `execute_inner`.
 pub static EXECUTE_DETAIL_DURATION_US: LazyLock<HistogramVec> = LazyLock::new(|| {
     register_histogram_vec(
         "agave_execute_detail_duration_us",
-        "Deeper breakdown of program execution, in microseconds, from ExecuteDetailsTimings",
+        "Deeper breakdown of program execution, in microseconds, from ExecuteDetailsTimings and \
+         the VM memory pool",
         &["phase"],
+    )
+});
+
+/// VM executions, CPI callees included, counted as stacks returned to (and
+/// zeroed by) the VM memory pool while the bank's load-execute-commit path
+/// (`Bank::load_execute_and_commit_transactions*`, which replay uses) executed
+/// a batch. VM executions on other paths are not counted: the banking stage
+/// (this node's own leader slots, which call `load_and_execute_transactions`
+/// directly) and transaction simulation. The same applies to the
+/// `vm_stack_reset`/`vm_heap_reset` phases. Divided by notified transactions
+/// it approximates VM executions per transaction (a batch that fails block
+/// verification after executing is counted but never notified; rare).
+pub static EXECUTE_VM_CALLS_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter(
+        "agave_execute_vm_calls_total",
+        "VM executions (incl. CPI callees) during load-execute-commit batches",
     )
 });
 
@@ -651,5 +677,8 @@ mod tests {
         PARTIAL_DATA_SET_TOTAL.with_label_values(&["chunk_sent"]);
         PARTIAL_DATA_SET_LEAD_US.observe(0.0);
         PARTIAL_DATA_SET_REPLAY_ENABLED.get();
+        EXECUTE_VM_CALLS_TOTAL.get();
+        EXECUTE_DETAIL_DURATION_US.with_label_values(&["vm_stack_reset"]);
+        EXECUTE_DETAIL_DURATION_US.with_label_values(&["vm_heap_reset"]);
     }
 }

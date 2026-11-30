@@ -529,6 +529,73 @@ mod tests {
         assert!(program_cache_event_count("eviction").saturating_sub(evictions) >= 11);
     }
 
+    // The VM memory counters are thread-local (exact deltas); the Prometheus
+    // statics are process-wide and other tests observe them concurrently, so
+    // only lower bounds on those are asserted.
+    #[test]
+    fn test_execute_timings_snapshot_observes_vm_memory_resets() {
+        use {
+            crate::bank::ExecuteTimingsSnapshot,
+            solana_metrics::pipeline_metrics::{
+                EXECUTE_DETAIL_DURATION_US, EXECUTE_VM_CALLS_TOTAL,
+            },
+            solana_program_runtime::{
+                execution_budget::MAX_CALL_DEPTH, mem_pool::VmMemoryPool,
+                solana_sbpf::vm::get_stack_frame_size,
+            },
+            solana_svm_timings::ExecuteTimings,
+        };
+
+        let timings = ExecuteTimings::default();
+        let mut pool = VmMemoryPool::new();
+        let before = ExecuteTimingsSnapshot::capture(&timings);
+        let stack = pool.get_stack(get_stack_frame_size().saturating_mul(MAX_CALL_DEPTH));
+        assert!(pool.put_stack(stack));
+        let after = ExecuteTimingsSnapshot::capture(&timings);
+
+        let (vm_before, vm_after) = (before.vm_memory.unwrap(), after.vm_memory.unwrap());
+        assert_eq!(
+            vm_after.stacks_reset,
+            vm_before.stacks_reset.saturating_add(1)
+        );
+        assert!(vm_after.stack_reset_ns > vm_before.stack_reset_ns);
+        assert_eq!(vm_after.heaps_reset, vm_before.heaps_reset);
+        assert_eq!(vm_after.heap_reset_ns, vm_before.heap_reset_ns);
+
+        // Exact values for what `observe_deltas` exports: one VM call, the
+        // stack time (not the heap's) under `vm_stack_reset`, nothing for heap.
+        let deltas = before.vm_memory_deltas(&after).unwrap();
+        assert_eq!(deltas.vm_calls, 1);
+        assert_eq!(
+            deltas.stack_reset_us,
+            vm_after
+                .stack_reset_ns
+                .saturating_sub(vm_before.stack_reset_ns) as f64
+                / 1_000.0
+        );
+        assert!(deltas.stack_reset_us > 0.0);
+        assert_eq!(deltas.heap_reset_us, 0.0);
+        // A snapshot that could not read the counters yields no deltas.
+        let unreadable = ExecuteTimingsSnapshot {
+            vm_memory: None,
+            ..ExecuteTimingsSnapshot::capture(&timings)
+        };
+        assert_eq!(before.vm_memory_deltas(&unreadable), None);
+        assert_eq!(unreadable.vm_memory_deltas(&after), None);
+
+        let stack_reset = EXECUTE_DETAIL_DURATION_US.with_label_values(&["vm_stack_reset"]);
+        let heap_reset = EXECUTE_DETAIL_DURATION_US.with_label_values(&["vm_heap_reset"]);
+        let vm_calls = EXECUTE_VM_CALLS_TOTAL.get();
+        let stack_samples = stack_reset.get_sample_count();
+        let heap_samples = heap_reset.get_sample_count();
+
+        before.observe_deltas(&after);
+
+        assert!(EXECUTE_VM_CALLS_TOTAL.get().saturating_sub(vm_calls) >= 1);
+        assert!(stack_reset.get_sample_count().saturating_sub(stack_samples) >= 1);
+        assert!(heap_reset.get_sample_count().saturating_sub(heap_samples) >= 1);
+    }
+
     #[test]
     fn test_new_from_parent_takes_and_resets_program_cache_stats() {
         let genesis_config = create_genesis_config(1_000_000).genesis_config;
