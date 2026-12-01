@@ -219,6 +219,104 @@ pub static EXECUTE_VM_CALLS_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
     )
 });
 
+/// Per-transaction replay cost as seen by a unified-scheduler handler thread,
+/// split by how the transaction reached the handler. Observed once per task by
+/// the handler after it has sent the task back to the scheduler thread.
+///
+/// `queue`:
+/// - `blocked`: the task came on the main runnable channel, i.e. it was
+///   dispatched by `SchedulingStateMachine::schedule_next_unblocked_task` after
+///   waiting for a conflicting earlier transaction (read-write or write-write
+///   on some account) to finish. These are the non-first transactions of
+///   conflict chains.
+/// - `idle`: the task came on the aux channel: all its accounts were lockable
+///   when it arrived (its conflicts, if any, had already finished). This
+///   includes the first transaction of each conflict chain.
+///
+/// The former (since removed)
+/// `agave_scheduler_queue_wait_duration_us{task="blocked"|"unblocked"}` used
+/// the same split (`unblocked` there is `idle` here). Its numbers are not
+/// directly comparable: it measured queue wait, not the handler's work, and
+/// only for transactions the pipeline-latency tracker followed, while this
+/// records every replayed transaction.
+///
+/// Most replayed transactions are votes, which run a builtin program, so all
+/// their `vm_*` parts are 0. If the vote share differs between the queues,
+/// compare `vm_*` across queues only after normalizing (e.g. per VM run with
+/// `agave_execute_vm_calls_total`, or per non-zero sample).
+///
+/// `part`, each from the task's own `ExecuteTimings` (every task starts from
+/// fresh timings) except `handle`:
+/// - `handle`: wall time of the handler's work on the task: prepare the
+///   batch, load/execute, commit, block cost check, vote send, priority-fee
+///   cache update and the transaction-status batch. The handler's share of one
+///   hop on a conflict chain (the rest is scheduler/channel hand-off).
+/// - `load`: `ExecuteTimingType::LoadUs`.
+/// - `execute`: `ExecuteTimingType::ExecuteUs` (SVM execution of the loaded
+///   transaction, including program-cache work and the post-execution checks).
+/// - `process_message`: `execute_accessories.process_message_us`, the
+///   instruction-processing part of `execute` (all instructions: builtins, VM
+///   runs and CPIs). Not in Prometheus otherwise; only the legacy
+///   `execute_accessories_process_message_us` datapoint reports it.
+/// - `vm_execute_inner`, `vm_serialize`, `vm_create`: `details.execute_us`,
+///   `details.serialize_us`, `details.create_vm_us`.
+///
+/// `load`, `execute` and the `vm_*` parts are the same per-transaction values
+/// as `agave_execute_phase_duration_us` / `agave_execute_detail_duration_us`
+/// (a replay batch is one transaction under the unified scheduler); they are
+/// repeated here only to get the `queue` split.
+///
+/// Caveats: parts are nested, not additive. `handle` >= `load` + `execute`, and
+/// `execute` >= `process_message` holds exactly per sample (the
+/// `process_message` timer runs inside the `execute` one; `execute` also
+/// covers program-cache work, building and dropping the invoke context, and
+/// the post-execution checks). Comparisons with the `vm_*` parts are only
+/// approximate: `vm_execute_inner` is self-time per VM run (nested VM runs'
+/// own execution is subtracted) but still includes the run's own stack/heap
+/// zeroing (`vm_stack_reset`/`vm_heap_reset` in
+/// `agave_execute_detail_duration_us`), CPI syscall overhead, the whole run of
+/// any builtin program invoked through CPI (only nested VM time is
+/// subtracted), and each VM callee's serialize/create_vm/deserialize, so callee
+/// serialize/create_vm are counted both there and in `vm_serialize`/`vm_create`.
+/// Every value is truncated to whole microseconds per call (per VM run for the
+/// `vm_*` parts), and the smallest bucket is 10us, so most small parts land in
+/// the first bucket: compare means (`_sum`/`_count`), not percentiles.
+pub static REPLAY_TASK_DURATION_US: LazyLock<HistogramVec> = LazyLock::new(|| {
+    register_histogram_vec(
+        "agave_replay_task_duration_us",
+        "Per-transaction replay cost on unified-scheduler handlers, by dispatch queue and part, \
+         in microseconds",
+        &["queue", "part"],
+    )
+});
+
+/// `queue` label values of `REPLAY_TASK_DURATION_US`, in the index order of
+/// `REPLAY_TASK_DURATION_CHILDREN`.
+pub const REPLAY_TASK_QUEUES: [&str; 2] = ["blocked", "idle"];
+
+/// `part` label values of `REPLAY_TASK_DURATION_US`, in the index order of
+/// `REPLAY_TASK_DURATION_CHILDREN`.
+pub const REPLAY_TASK_PARTS: [&str; 7] = [
+    "handle",
+    "load",
+    "execute",
+    "process_message",
+    "vm_execute_inner",
+    "vm_serialize",
+    "vm_create",
+];
+
+/// `REPLAY_TASK_DURATION_US` children resolved once, indexed
+/// `[queue][part]` as in `REPLAY_TASK_QUEUES` / `REPLAY_TASK_PARTS`, so the
+/// per-transaction path observes without label hashing or registry locks.
+pub static REPLAY_TASK_DURATION_CHILDREN: LazyLock<
+    [[Histogram; REPLAY_TASK_PARTS.len()]; REPLAY_TASK_QUEUES.len()],
+> = LazyLock::new(|| {
+    REPLAY_TASK_QUEUES.map(|queue| {
+        REPLAY_TASK_PARTS.map(|part| REPLAY_TASK_DURATION_US.with_label_values(&[queue, part]))
+    })
+});
+
 /// Time spent inside a Geyser plugin notify callback, labeled by
 /// `notifier`: `account_update`, `slot_status`, `deshred_transaction`,
 /// `transaction`.
@@ -680,5 +778,21 @@ mod tests {
         EXECUTE_VM_CALLS_TOTAL.get();
         EXECUTE_DETAIL_DURATION_US.with_label_values(&["vm_stack_reset"]);
         EXECUTE_DETAIL_DURATION_US.with_label_values(&["vm_heap_reset"]);
+
+        // Resolves all queue x part children of the replay task histogram.
+        for (queue, children) in REPLAY_TASK_QUEUES
+            .iter()
+            .zip(REPLAY_TASK_DURATION_CHILDREN.iter())
+        {
+            for (part, child) in REPLAY_TASK_PARTS.iter().zip(children.iter()) {
+                child.observe(0.0);
+                assert_eq!(
+                    REPLAY_TASK_DURATION_US
+                        .with_label_values(&[queue, part])
+                        .get_sample_count(),
+                    child.get_sample_count()
+                );
+            }
+        }
     }
 }
