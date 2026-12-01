@@ -30,6 +30,7 @@ use {
     scopeguard::defer,
     solana_clock::Slot,
     solana_cost_model::transaction_cost::TrackedCost,
+    solana_metrics::pipeline_metrics::{REPLAY_TASK_DURATION_CHILDREN, REPLAY_TASK_PARTS},
     solana_pubkey::Pubkey,
     solana_runtime::{
         bank::Bank,
@@ -46,7 +47,7 @@ use {
         vote_sender_types::{ReplayVoteSendType, ReplayVoteSender},
     },
     solana_runtime_transaction::runtime_transaction::ReplayTransaction,
-    solana_svm_timings::ExecuteTimings,
+    solana_svm_timings::{ExecuteTimingType, ExecuteTimings},
     solana_transaction_error::{TransactionError, TransactionResult as Result},
     solana_unified_scheduler_logic::{
         BlockSize, Capability, OrderedTaskId, SchedulingStateMachine, Task, UsageQueue,
@@ -58,7 +59,7 @@ use {
         marker::PhantomData,
         mem,
         sync::{
-            Arc, Mutex, OnceLock, Weak,
+            Arc, LazyLock, Mutex, OnceLock, Weak,
             atomic::{AtomicU64, Ordering::Relaxed},
         },
         thread::{self, JoinHandle, sleep},
@@ -689,6 +690,60 @@ impl ExecutedTask {
     }
 }
 
+/// How a task reached a handler thread; the `queue` label of
+/// `agave_replay_task_duration_us`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayTaskQueue {
+    /// Main runnable channel: dispatched after waiting on a conflicting task.
+    Blocked,
+    /// Aux channel: runnable when it arrived.
+    Idle,
+}
+
+impl ReplayTaskQueue {
+    /// Index into `REPLAY_TASK_QUEUES` / `REPLAY_TASK_DURATION_CHILDREN`.
+    fn index(self) -> usize {
+        match self {
+            Self::Blocked => 0,
+            Self::Idle => 1,
+        }
+    }
+}
+
+/// One task's `agave_replay_task_duration_us` values, copied out of its
+/// `ExecutedTask` before the task is sent back, and observed after the send so
+/// the histogram work stays off the conflict-chain critical path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReplayTaskTimingSample {
+    queue: ReplayTaskQueue,
+    /// In the order of `REPLAY_TASK_PARTS`.
+    values_us: [u64; REPLAY_TASK_PARTS.len()],
+}
+
+impl ReplayTaskTimingSample {
+    fn new(queue: ReplayTaskQueue, handle: Duration, timings: &ExecuteTimings) -> Self {
+        Self {
+            queue,
+            values_us: [
+                u64::try_from(handle.as_micros()).unwrap_or(u64::MAX),
+                timings.metrics[ExecuteTimingType::LoadUs].0,
+                timings.metrics[ExecuteTimingType::ExecuteUs].0,
+                timings.execute_accessories.process_message_us.0,
+                timings.details.execute_us.0,
+                timings.details.serialize_us.0,
+                timings.details.create_vm_us.0,
+            ],
+        }
+    }
+
+    fn observe(&self) {
+        let children = &REPLAY_TASK_DURATION_CHILDREN[self.queue.index()];
+        for (child, value_us) in children.iter().zip(self.values_us) {
+            child.observe(value_us as f64);
+        }
+    }
+}
+
 // A very tiny generic message type to signal about opening and closing of subchannels, which are
 // logically segmented series of Payloads (P1) over a single continuous time-span, potentially
 // carrying some subchannel metadata (P2) upon opening a new subchannel.
@@ -1307,12 +1362,15 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
         task: Task,
         handler_context: &HandlerContext,
         handler_timings: &Mutex<ExecuteTimings>,
-    ) -> ExecutedTask {
+        queue: ReplayTaskQueue,
+    ) -> (ExecutedTask, ReplayTaskTimingSample) {
         debug!("handling task at {:?}", thread::current());
         let mut timings = ExecuteTimings::default();
+        let handle_start = Instant::now();
         let result = TH::handle(&mut timings, scheduling_context, &task, handler_context);
+        let timing_sample = ReplayTaskTimingSample::new(queue, handle_start.elapsed(), &timings);
         handler_timings.lock().unwrap().accumulate(&timings);
-        ExecutedTask { task, result }
+        (ExecutedTask { task, result }, timing_sample)
     }
 
     fn take_handler_timings(handler_timings: &HandlerTimings, timings: &mut ExecuteTimings) {
@@ -1828,13 +1886,22 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                     None
                 };
 
+                // Register the replay task histograms here, once per handler thread, so the
+                // registry work stays out of every task's path. This can only panic on a
+                // duplicate metric name (the metrics crate's unit test forces it); every handler
+                // thread then dies before handling any task, and the scheduler thread panics once
+                // all handler receivers are gone.
+                LazyLock::force(&REPLAY_TASK_DURATION_CHILDREN);
+
                 loop {
-                    let (task, sender) = match runnable_task_receiver.recv() {
-                        Ok(chained_channel::Received::Primary(task)) => {
-                            (task, &finished_blocked_task_sender)
-                        }
+                    let (task, sender, queue) = match runnable_task_receiver.recv() {
+                        Ok(chained_channel::Received::Primary(task)) => (
+                            task,
+                            &finished_blocked_task_sender,
+                            ReplayTaskQueue::Blocked,
+                        ),
                         Ok(chained_channel::Received::Auxiliary(task)) => {
-                            (task, &finished_idle_task_sender)
+                            (task, &finished_idle_task_sender, ReplayTaskQueue::Idle)
                         }
                         Err(RecvError) => break,
                     };
@@ -1855,16 +1922,21 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                             warn!("failed to notify a panic from {current_thread:?}");
                         }
                     }
-                    let executed_task = Self::execute_task_with_handler(
+                    let (executed_task, timing_sample) = Self::execute_task_with_handler(
                         runnable_task_receiver.context(),
                         task,
                         &handler_context,
                         &handler_timings[thread_index],
+                        queue,
                     );
                     if sender.send(Ok(executed_task)).is_err() {
                         warn!("handler_thread: scheduler thread aborted...");
                         break;
                     }
+                    // Still inside the `defer!` scope above: keep this infallible (it only does
+                    // atomic histogram updates), or a panic here would report HandlerPanicked for
+                    // a task already sent back as Ok.
+                    timing_sample.observe();
                 }
             }
         };
@@ -4059,6 +4131,141 @@ mod tests {
         assert_eq!(
             DefaultSchedulerPool::calculate_default_handler_count(None),
             4
+        );
+    }
+
+    #[test]
+    fn test_replay_task_timing_sample_new() {
+        use solana_metrics::pipeline_metrics::REPLAY_TASK_QUEUES;
+
+        assert_eq!(
+            REPLAY_TASK_QUEUES[ReplayTaskQueue::Blocked.index()],
+            "blocked"
+        );
+        assert_eq!(REPLAY_TASK_QUEUES[ReplayTaskQueue::Idle.index()], "idle");
+
+        let mut timings = ExecuteTimings::default();
+        timings.metrics[ExecuteTimingType::LoadUs] += 2;
+        timings.metrics[ExecuteTimingType::ExecuteUs] += 3;
+        timings.execute_accessories.process_message_us = Saturating(4);
+        timings.details.execute_us = Saturating(5);
+        timings.details.serialize_us = Saturating(6);
+        timings.details.create_vm_us = Saturating(7);
+        // Not exported; must not leak into any part.
+        timings.metrics[ExecuteTimingType::CheckUs] += 99;
+        timings.details.deserialize_us = Saturating(99);
+
+        let sample =
+            ReplayTaskTimingSample::new(ReplayTaskQueue::Idle, Duration::from_micros(1), &timings);
+        assert_eq!(sample.queue, ReplayTaskQueue::Idle);
+        let by_part: Vec<_> = REPLAY_TASK_PARTS
+            .iter()
+            .copied()
+            .zip(sample.values_us)
+            .collect();
+        assert_eq!(
+            by_part,
+            [
+                ("handle", 1),
+                ("load", 2),
+                ("execute", 3),
+                ("process_message", 4),
+                ("vm_execute_inner", 5),
+                ("vm_serialize", 6),
+                ("vm_create", 7),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_replay_task_duration_queue_labels() {
+        use solana_metrics::pipeline_metrics::REPLAY_TASK_DURATION_US;
+
+        agave_logger::setup();
+
+        // Large, distinct LoadUs values injected per queue, so samples from other tests running
+        // concurrently in this binary (real loads of tens of us) can't satisfy the bounds below,
+        // and a swapped queue mapping fails them.
+        const IDLE_LOAD_US: u64 = 100_000_007;
+        const BLOCKED_LOAD_US: u64 = 200_000_011;
+
+        #[derive(Debug)]
+        struct SentinelLoadHandler;
+        impl TaskHandler for SentinelLoadHandler {
+            fn handle(
+                timings: &mut ExecuteTimings,
+                _scheduling_context: &SchedulingContext,
+                task: &Task,
+                _handler_context: &HandlerContext,
+            ) -> Result<TrackedCost> {
+                match task.task_id() {
+                    0 => {
+                        // Hold the mint lock until tasks 1 and 2 are buffered behind it.
+                        sleepless_testing::at(TestCheckPoint::AfterBufferedTask);
+                        timings.metrics[ExecuteTimingType::LoadUs] += IDLE_LOAD_US;
+                    }
+                    1 | 2 => timings.metrics[ExecuteTimingType::LoadUs] += BLOCKED_LOAD_US,
+                    _ => unreachable!(),
+                }
+                Ok(TrackedCost::default())
+            }
+        }
+
+        let load_sum = |queue: &str| {
+            REPLAY_TASK_DURATION_US
+                .with_label_values(&[queue, "load"])
+                .get_sample_sum()
+        };
+        let (idle_before, blocked_before) = (load_sum("idle"), load_sum("blocked"));
+
+        let _progress = sleepless_testing::setup(&[
+            &CheckPoint::BufferedOrDroppedTask(1),
+            &CheckPoint::BufferedOrDroppedTask(2),
+            &TestCheckPoint::AfterBufferedTask,
+        ]);
+
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10_000);
+        let bank = Bank::new_for_tests(&genesis_config);
+        let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
+        // A fresh pool, so the scheduler and handler threads are spawned here and inherit the
+        // sleepless_testing progress.
+        let pool = SchedulerPool::<PooledScheduler<SentinelLoadHandler>, _>::new_for_verification(
+            None, None, None, None, None,
+        );
+        let scheduler = pool.do_take_scheduler(SchedulingContext::new(bank));
+
+        // All three write-lock the mint, so task 0 is runnable on arrival (idle) and tasks 1 and
+        // 2 are buffered behind it and dispatched once unblocked (blocked).
+        for task_id in 0..3 {
+            let tx = ReplayTransaction::from(system_transaction::transfer(
+                &mint_keypair,
+                &solana_pubkey::new_rand(),
+                2,
+                genesis_config.hash(),
+            ));
+            scheduler.schedule_execution(tx, task_id).unwrap();
+        }
+
+        let ((result, _timings), scheduler_inner) = scheduler.into_inner();
+        assert_matches!(result, Ok(()));
+        // Joins the handler threads, so every post-send observe() has run.
+        drop::<PooledSchedulerInner<_, _>>(scheduler_inner);
+
+        let idle_delta = load_sum("idle") - idle_before;
+        let blocked_delta = load_sum("blocked") - blocked_before;
+        let idle_expected = IDLE_LOAD_US as f64;
+        let blocked_expected = (2 * BLOCKED_LOAD_US) as f64;
+        assert!(
+            (idle_expected..idle_expected + 100_000_000.0).contains(&idle_delta),
+            "idle load sum delta {idle_delta}"
+        );
+        assert!(
+            (blocked_expected..blocked_expected + 100_000_000.0).contains(&blocked_delta),
+            "blocked load sum delta {blocked_delta}"
         );
     }
 }
