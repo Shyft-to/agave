@@ -27,6 +27,9 @@ use {
     log::*,
     scopeguard::defer,
     solana_clock::Slot,
+    solana_metrics::pipeline_metrics::{
+        REPLAY_TASK_DURATION_CHILDREN, REPLAY_TASK_PARTS, SHADOW_REPLAY_ENABLED,
+    },
     solana_pubkey::Pubkey,
     solana_runtime::{
         installed_scheduler_pool::{
@@ -41,7 +44,6 @@ use {
         },
         vote_sender_types::{ReplayVoteSendType, ReplayVoteSender},
     },
-    solana_metrics::pipeline_metrics::{REPLAY_TASK_DURATION_CHILDREN, REPLAY_TASK_PARTS},
     solana_runtime_transaction::runtime_transaction::ReplayTransaction,
     solana_svm_timings::{ExecuteTimingType, ExecuteTimings},
     solana_transaction_error::{TransactionError, TransactionResult as Result},
@@ -64,9 +66,11 @@ use {
 
 mod conflict_analyzer;
 mod sleepless_testing;
+mod speculation;
 use crate::{
     conflict_analyzer::{ConflictAnalyzer, FinishedTask, TaskKey},
     sleepless_testing::BuilderTracked,
+    speculation::{AccountVersions, Speculation},
 };
 
 #[cfg(test)]
@@ -82,6 +86,8 @@ enum CheckPoint<'a> {
     BufferedOrDroppedTask(OrderedTaskId),
     TaskHandled(OrderedTaskId),
     TaskAccumulated(OrderedTaskId, &'a Result<()>),
+    SpeculationStarted(OrderedTaskId),
+    Speculated(OrderedTaskId),
     SessionEnding,
     SessionFinished(Slot),
     SchedulerThreadAborted,
@@ -137,6 +143,10 @@ pub struct SchedulerPool<S: SpawnableScheduler<TH>, TH: TaskHandler> {
     // Metrics only: classifies replayed transactions' conflict waits
     // (`agave_replay_conflict_wait_duration_us`) on its own thread.
     conflict_analyzer: ConflictAnalyzer,
+    // Shadow replay (`AGAVE_SHADOW_REPLAY=1`, see `speculation`): the account
+    // versions shared by all schedulers of this pool. Unset (the default) means
+    // shadow replay is off.
+    shadow_replay: OnceLock<Arc<AccountVersions>>,
     _phantom: PhantomData<TH>,
 }
 
@@ -463,7 +473,28 @@ where
             scheduler_pool_sender: scheduler_pool_sender.clone(),
             cleaner_thread,
             conflict_analyzer: ConflictAnalyzer::spawn(),
+            shadow_replay: OnceLock::new(),
             _phantom: PhantomData,
+        });
+
+        // Tests never read the environment; they enable shadow replay explicitly.
+        #[cfg(not(test))]
+        if speculation::shadow_replay_requested_by_env() {
+            info!(
+                "shadow replay enabled ({}=1): blocked transactions are also executed early and \
+                 compared, never committed",
+                speculation::SHADOW_REPLAY_ENV
+            );
+            let _ = scheduler_pool
+                .shadow_replay
+                .set(Arc::new(AccountVersions::new(
+                    speculation::PRODUCTION_VERSION_BITS,
+                )));
+        }
+        SHADOW_REPLAY_ENABLED.set(if scheduler_pool.shadow_replay.get().is_some() {
+            1.0
+        } else {
+            0.0
         });
 
         scheduler_pool_sender
@@ -1153,7 +1184,10 @@ struct ThreadManager<S: SpawnableScheduler<TH>, TH: TaskHandler> {
     session_result_receiver: Receiver<ResultWithTimings>,
     session_result_with_timings: Option<ResultWithTimings>,
     scheduler_thread: Option<JoinHandle<()>>,
+    // Includes the speculation thread when shadow replay is on.
     handler_threads: Vec<JoinHandle<()>>,
+    // Shadow replay state shared by this scheduler's threads; `None` when off.
+    speculation: Option<Arc<Speculation>>,
 }
 
 struct HandlerPanicked;
@@ -1174,6 +1208,7 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
             session_result_with_timings: None,
             scheduler_thread: None,
             handler_threads: vec![],
+            speculation: None,
         }
     }
 
@@ -1283,6 +1318,18 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
     ) {
         let mut current_slot = context.slot();
         let (mut is_finished, mut session_ending) = (false, false);
+
+        // Shadow replay (see `speculation`): `None`s unless enabled for the pool.
+        let (mut scheduler_speculation, handler_speculation, speculator) =
+            match self.pool.shadow_replay.get() {
+                Some(versions) => {
+                    let (shared, scheduler, handler, speculator) =
+                        speculation::new_speculation(versions.clone(), context.bank());
+                    self.speculation = Some(shared);
+                    (Some(scheduler), Some(handler), Some(speculator))
+                }
+                None => (None, None, None),
+            };
 
         // Firstly, setup bi-directional messaging between the scheduler and handlers to pass
         // around tasks, by creating 2 channels (one for to-be-handled tasks from the scheduler to
@@ -1497,11 +1544,19 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                                     Ok(NewTaskPayload::Payload(task)) => {
                                         let task_id = task.task_id();
                                         sleepless_testing::at(CheckPoint::NewTask(task_id));
+                                        // Shadow replay: kept in case the task is buffered.
+                                        let speculation_task =
+                                            scheduler_speculation.as_ref().map(|_| task.clone());
 
                                         if let Some(task) = state_machine.schedule_or_buffer_task(task, session_ending) {
                                             runnable_task_sender.send_aux_payload(task).unwrap();
                                         } else {
                                             sleepless_testing::at(CheckPoint::BufferedOrDroppedTask(task_id));
+                                            if let (Some(speculation), Some(task)) =
+                                                (scheduler_speculation.as_mut(), speculation_task)
+                                            {
+                                                speculation.offer(task);
+                                            }
                                         }
                                     }
                                     Ok(NewTaskPayload::CloseSubchannel) => {
@@ -1542,12 +1597,20 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                     }
                     assert!(mem::replace(&mut is_finished, false));
 
+                    // Shadow replay: the block must not finish while any of its early
+                    // executions is running or queued.
+                    if let Some(speculation) = scheduler_speculation.as_mut() {
+                        speculation.wait_for_outstanding();
+                    }
                     sleepless_testing::at(CheckPoint::SessionFinished(current_slot));
                     // Finalize the current session after asserting it's explicitly requested so.
                     // Send result first because this is blocking the replay code-path.
                     session_result_sender
                         .send(result_with_timings)
                         .expect("always outlived receiver");
+                    if let Some(speculation) = &scheduler_speculation {
+                        speculation.reset_for_next_session();
+                    }
 
                     state_machine.reinitialize();
                     assert!(mem::replace(&mut session_ending, false));
@@ -1589,6 +1652,9 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                                 // enter into the preceding `while(!is_finished) {...}` loop again.
                                 // Before that, propagate new SchedulingContext to handler threads
                                 current_slot = new_context.slot();
+                                if let Some(speculation) = scheduler_speculation.as_mut() {
+                                    speculation.set_bank(new_context.bank());
+                                }
                                 runnable_task_sender
                                     .send_chained_channel(
                                         &new_context,
@@ -1628,6 +1694,12 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                 // last result_with_timings into the channel without exception. Usually,
                 // result_with_timings will contain the Err variant at this point, indicating the
                 // occurrence of transaction error.
+                //
+                // Shadow replay: as for a normal session end, no early execution may still be
+                // running once the result is out.
+                if let Some(speculation) = scheduler_speculation.as_mut() {
+                    speculation.wait_for_outstanding();
+                }
                 session_result_sender
                     .send(result_with_timings)
                     .expect("always outlived receiver");
@@ -1646,6 +1718,7 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
         let conflict_analyzer = self.pool.conflict_analyzer.clone();
         let handler_main_loop = |thread_index: usize, assigned_arena: Option<Arena>| {
             let conflict_analyzer = conflict_analyzer.clone();
+            let handler_speculation = handler_speculation.clone();
             let handler_context = handler_context.clone();
             let mut runnable_task_receiver = runnable_task_receiver.clone();
             let finished_blocked_task_sender = finished_blocked_task_sender.clone();
@@ -1696,6 +1769,11 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                 if conflict_analyzer.is_enabled() {
                     enable_committed_accounts_capture();
                 }
+                // Shadow replay: lets each commit report what it changed (version bumps and
+                // effects to compare).
+                if let Some(speculation) = &handler_speculation {
+                    speculation.enable_capture();
+                }
 
                 loop {
                     let (task, sender, queue) = select_biased! {
@@ -1738,12 +1816,22 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                     let mut task = ExecutedTask::new_boxed(task);
                     // Discard anything a commit outside this loop may have left behind.
                     drop(take_committed_accounts());
+                    // Shadow replay: take this task's early result, if any, and check its
+                    // validity before this execution changes anything.
+                    let speculated = handler_speculation.as_ref().and_then(|speculation| {
+                        speculation.before_execution(&task.task, queue == ReplayTaskQueue::Blocked)
+                    });
                     let handle_start = Instant::now();
                     Self::execute_task_with_handler(
                         runnable_task_receiver.context(),
                         &mut task,
                         &handler_context,
                     );
+                    // Shadow replay: bump the versions of what the commit changed BEFORE the
+                    // task is reported finished (which lets conflicting tasks run).
+                    let compare_job = handler_speculation.as_ref().and_then(|speculation| {
+                        speculation.after_execution(&task.task, speculated)
+                    });
                     let timing_sample = ReplayTaskTimingSample::new(
                         queue,
                         handle_start.elapsed(),
@@ -1762,6 +1850,9 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                     // histogram updates and a non-blocking try_send), or a panic here would
                     // report HandlerPanicked for a task already sent back as Ok.
                     timing_sample.observe();
+                    if let (Some(speculation), Some(job)) = (&handler_speculation, compare_job) {
+                        speculation.submit(job);
+                    }
                     if let Some(key) = task_key {
                         conflict_analyzer.record_finish(FinishedTask {
                             session: (
@@ -1805,6 +1896,17 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                 }
             })
             .collect();
+
+        // Shadow replay: joined with the handler threads. It exits once the scheduler thread
+        // (the only holder of its request sender) and all handler threads are gone.
+        if let Some(speculator) = speculator {
+            self.handler_threads.push(
+                thread::Builder::new()
+                    .name(format!("solScSpec{mode_char}"))
+                    .spawn_tracked(move || speculator.run())
+                    .unwrap(),
+            );
+        }
     }
 
     fn send_task(&self, task: Task) -> ScheduleResult {
@@ -2212,6 +2314,8 @@ mod tests {
         AfterTimeoutListenerTriggered,
         BeforeThreadManagerDrop,
         BeforeEndSession,
+        AfterSpeculated,
+        ReleaseSpeculation,
     }
 
     #[test]
@@ -4097,5 +4201,328 @@ mod tests {
         ] {
             assert_eq!(analyzer.count(kind), 0, "{kind:?}");
         }
+    }
+
+    /// A pool with shadow replay on, never read from the environment in tests.
+    fn new_shadow_replay_pool<TH: TaskHandler>(
+        handler_count: usize,
+    ) -> Arc<SchedulerPool<PooledScheduler<TH>, TH>> {
+        let pool = SchedulerPool::<PooledScheduler<TH>, _>::new_for_verification(
+            Some(handler_count),
+            None,
+            None,
+            None,
+            None,
+        );
+        // Production size: with a small table, unrelated accounts can share a version and make
+        // a valid result look stale.
+        pool.shadow_replay
+            .set(Arc::new(AccountVersions::new(20)))
+            .unwrap();
+        pool
+    }
+
+    #[test]
+    fn test_shadow_replay_off_by_default() {
+        let pool = DefaultSchedulerPool::new_for_verification(Some(2), None, None, None, None);
+        assert!(pool.shadow_replay.get().is_none());
+        let scheduler = pool.do_take_scheduler(SchedulingContext::new(Arc::new(
+            Bank::default_for_tests(),
+        )));
+        let thread_manager = &scheduler.inner.thread_manager;
+        assert!(thread_manager.speculation.is_none());
+        // No speculation thread: only the handler threads.
+        assert_eq!(thread_manager.handler_threads.len(), 2);
+        let ((result, _timings), _scheduler_inner) = scheduler.into_inner();
+        assert_matches!(result, Ok(()));
+
+        let pool = new_shadow_replay_pool::<DefaultTaskHandler>(2);
+        let scheduler = pool.do_take_scheduler(SchedulingContext::new(Arc::new(
+            Bank::default_for_tests(),
+        )));
+        assert!(scheduler.inner.thread_manager.speculation.is_some());
+        assert_eq!(scheduler.inner.thread_manager.handler_threads.len(), 3);
+        let ((result, _timings), _scheduler_inner) = scheduler.into_inner();
+        assert_matches!(result, Ok(()));
+    }
+
+    /// Real execution, but task 0 waits until task 1 was executed early.
+    #[derive(Debug)]
+    struct StallUntilSpeculatedHandler;
+    impl TaskHandler for StallUntilSpeculatedHandler {
+        fn handle(
+            result: &mut Result<()>,
+            timings: &mut ExecuteTimings,
+            scheduling_context: &SchedulingContext,
+            task: &Task,
+            handler_context: &HandlerContext,
+        ) {
+            if task.task_id() == 0 {
+                sleepless_testing::at(TestCheckPoint::AfterSpeculated);
+            }
+            DefaultTaskHandler::handle(result, timings, scheduling_context, task, handler_context);
+        }
+    }
+
+    /// Runs tx0 and tx1 (which must conflict) with shadow replay on, task 1
+    /// executed early while task 0 holds the conflicting lock. Returns the
+    /// scheduler's speculation counts.
+    fn run_shadow_replay_pair(
+        bank: Arc<Bank>,
+        tx0: ReplayTransaction,
+        tx1: ReplayTransaction,
+    ) -> Arc<Speculation> {
+        let _progress = sleepless_testing::setup(&[
+            &CheckPoint::BufferedOrDroppedTask(1),
+            &CheckPoint::Speculated(1),
+            &TestCheckPoint::AfterSpeculated,
+        ]);
+        // One handler thread: task 0 is executing (stalled) when task 1 arrives.
+        let pool = new_shadow_replay_pool::<StallUntilSpeculatedHandler>(1);
+        let scheduler = pool.do_take_scheduler(SchedulingContext::new(bank.clone()));
+        let speculation = scheduler.inner.thread_manager.speculation.clone().unwrap();
+        scheduler.schedule_execution(tx0, 0).unwrap();
+        scheduler.schedule_execution(tx1, 1).unwrap();
+
+        let transaction_count = bank.transaction_count();
+        let ((result, _timings), scheduler_inner) = scheduler.into_inner();
+        assert_matches!(result, Ok(()));
+        // Joins all threads, so every comparison has been made.
+        drop::<PooledSchedulerInner<_, _>>(scheduler_inner);
+        // Shadow replay never changes what is committed: both tasks, once.
+        assert_eq!(
+            bank.transaction_count(),
+            transaction_count.checked_add(2).unwrap()
+        );
+        let counts: Vec<_> = [
+            speculation::Event::QueueFull,
+            speculation::Event::Offered,
+            speculation::Event::Cancelled,
+            speculation::Event::TooLate,
+            speculation::Event::Ineligible,
+            speculation::Event::Refused,
+            speculation::Event::CacheMiss,
+            speculation::Event::NotProcessed,
+            speculation::Event::Speculated,
+        ]
+        .map(|event| (event, speculation.count(event)))
+        .into_iter()
+        .filter(|(_, count)| *count > 0)
+        .collect();
+        assert_eq!(
+            counts,
+            [
+                (speculation::Event::Offered, 1),
+                (speculation::Event::Speculated, 1)
+            ]
+        );
+        speculation
+    }
+
+    #[test]
+    fn test_shadow_replay_false_conflict_is_valid_match() {
+        agave_logger::setup();
+
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10_000_000_000);
+        let bank = Bank::new_for_tests(&genesis_config);
+        let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
+        let other_payer = Keypair::new();
+        let other_payer_address =
+            system_transaction::transfer(&other_payer, &Pubkey::new_unique(), 1, Hash::default())
+                .message
+                .account_keys[0];
+        bank.transfer(1_000_000_000, &mint_keypair, &other_payer_address)
+            .unwrap();
+
+        // Different payers and recipients, but both write-lock `shared`, which neither
+        // modifies: tx1 waits for tx0 although its result can't depend on it.
+        let shared = Pubkey::new_unique();
+        let [tx0, tx1] = [&mint_keypair, &other_payer].map(|payer| {
+            let mut tx = system_transaction::transfer(
+                payer,
+                &Pubkey::new_unique(),
+                100_000_000,
+                genesis_config.hash(),
+            );
+            // Insert before the (read-only) program id, so it is write-locked.
+            let program_index = tx.message.account_keys.len().checked_sub(1).unwrap();
+            tx.message.account_keys.insert(program_index, shared);
+            for instruction in &mut tx.message.instructions {
+                instruction.program_id_index = instruction.program_id_index.checked_add(1).unwrap();
+            }
+            ReplayTransaction::from(tx)
+        });
+
+        let speculation = run_shadow_replay_pair(bank.clone(), tx0, tx1);
+        assert_eq!(
+            speculation.count(speculation::Event::ValidMatch),
+            1,
+            "{:?}",
+            [
+                speculation::Event::ValidMismatch,
+                speculation::Event::StaleMatch,
+                speculation::Event::StaleMismatch,
+                speculation::Event::CommittedUnprocessed,
+                speculation::Event::CompareDropped,
+            ]
+            .map(|event| (event, speculation.count(event)))
+        );
+        for event in [
+            speculation::Event::ValidMismatch,
+            speculation::Event::StaleMatch,
+            speculation::Event::StaleMismatch,
+        ] {
+            assert_eq!(speculation.count(event), 0, "{event:?}");
+        }
+    }
+
+    #[test]
+    fn test_shadow_replay_true_conflict_is_stale() {
+        agave_logger::setup();
+
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10_000_000_000);
+        let bank = Bank::new_for_tests(&genesis_config);
+        let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
+        // Same payer: tx1's fee and transfer depend on tx0's.
+        let [tx0, tx1] = [0, 1].map(|_| {
+            ReplayTransaction::from(system_transaction::transfer(
+                &mint_keypair,
+                &Pubkey::new_unique(),
+                100_000_000,
+                genesis_config.hash(),
+            ))
+        });
+
+        let speculation = run_shadow_replay_pair(bank, tx0, tx1);
+        assert_eq!(speculation.count(speculation::Event::StaleMismatch), 1);
+        for event in [
+            speculation::Event::ValidMatch,
+            speculation::Event::ValidMismatch,
+            speculation::Event::StaleMatch,
+        ] {
+            assert_eq!(speculation.count(event), 0, "{event:?}");
+        }
+    }
+
+    #[test]
+    fn test_shadow_replay_block_waits_for_early_execution() {
+        agave_logger::setup();
+
+        // The early execution of task 1 is held at its start until the test releases it,
+        // after both tasks have been committed.
+        let _progress = sleepless_testing::setup(&[
+            &CheckPoint::BufferedOrDroppedTask(1),
+            &TestCheckPoint::AfterBufferedTask,
+            &TestCheckPoint::ReleaseSpeculation,
+            &CheckPoint::SpeculationStarted(1),
+        ]);
+
+        #[derive(Debug)]
+        struct StallUntilBufferedHandler;
+        impl TaskHandler for StallUntilBufferedHandler {
+            fn handle(
+                result: &mut Result<()>,
+                timings: &mut ExecuteTimings,
+                scheduling_context: &SchedulingContext,
+                task: &Task,
+                handler_context: &HandlerContext,
+            ) {
+                if task.task_id() == 0 {
+                    sleepless_testing::at(TestCheckPoint::AfterBufferedTask);
+                }
+                DefaultTaskHandler::handle(
+                    result,
+                    timings,
+                    scheduling_context,
+                    task,
+                    handler_context,
+                );
+            }
+        }
+
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10_000_000_000);
+        let bank = Bank::new_for_tests(&genesis_config);
+        let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
+        let pool = new_shadow_replay_pool::<StallUntilBufferedHandler>(1);
+        let scheduler = pool.do_take_scheduler(SchedulingContext::new(bank.clone()));
+        let speculation = scheduler.inner.thread_manager.speculation.clone().unwrap();
+        for task_id in 0..2 {
+            scheduler
+                .schedule_execution(
+                    ReplayTransaction::from(system_transaction::transfer(
+                        &mint_keypair,
+                        &Pubkey::new_unique(),
+                        100_000_000,
+                        genesis_config.hash(),
+                    )),
+                    task_id,
+                )
+                .unwrap();
+        }
+
+        let (result_sender, result_receiver) = crossbeam_channel::unbounded();
+        let ender = thread::spawn(move || {
+            let ((result, _timings), scheduler_inner) = scheduler.into_inner();
+            result_sender.send(result).unwrap();
+            scheduler_inner
+        });
+        // Both tasks are committed, so only the early execution is outstanding...
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while bank.transaction_count() < 2 {
+            assert!(Instant::now() < deadline, "tasks were not committed");
+            sleep(Duration::from_millis(1));
+        }
+        // ...and the block does not finish while it is.
+        assert_matches!(
+            result_receiver.recv_timeout(Duration::from_millis(300)),
+            Err(RecvTimeoutError::Timeout)
+        );
+        sleepless_testing::at(TestCheckPoint::ReleaseSpeculation);
+        assert_matches!(result_receiver.recv(), Ok(Ok(())));
+        drop::<PooledSchedulerInner<_, _>>(ender.join().unwrap());
+        // Released after the block ended: skipped, never executed.
+        assert_eq!(speculation.count(speculation::Event::Cancelled), 1);
+        assert_eq!(speculation.count(speculation::Event::Speculated), 0);
+    }
+
+    #[test]
+    fn test_shadow_replay_abort() {
+        agave_logger::setup();
+
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10_000);
+        let bank = Bank::new_for_tests(&genesis_config);
+        let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
+        let pool = new_shadow_replay_pool::<FaultyHandler>(1);
+        let scheduler = pool.do_take_scheduler(SchedulingContext::new(bank));
+        for task_id in 0..3 {
+            let tx = ReplayTransaction::from(system_transaction::transfer(
+                &mint_keypair,
+                &Pubkey::new_unique(),
+                2,
+                genesis_config.hash(),
+            ));
+            // May fail once the scheduler has aborted.
+            let _ = scheduler.schedule_execution(tx, task_id);
+        }
+        // The aborted scheduler still ends (no hang on outstanding early executions).
+        let ((result, _timings), scheduler_inner) = scheduler.into_inner();
+        assert_matches!(result, Err(TransactionError::AccountNotFound));
+        drop::<PooledSchedulerInner<_, _>>(scheduler_inner);
     }
 }

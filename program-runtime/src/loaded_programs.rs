@@ -630,6 +630,52 @@ impl<FG: ForkGraph> ProgramCache<FG> {
         increment_usage_counter: bool,
         count_hits_and_misses: bool,
     ) -> Option<Pubkey> {
+        self.extract_inner(
+            search_for,
+            loaded_programs_for_tx_batch,
+            program_runtime_environment_for_execution,
+            increment_usage_counter,
+            count_hits_and_misses,
+            true, // allow_loading
+        )
+    }
+
+    /// Like [`Self::extract`], but never starts a cooperative loading task and
+    /// never changes cache bookkeeping (usage counters, access slots, hit/miss
+    /// statistics). Programs found in the cache are moved out of `search_for`
+    /// into `loaded_programs_for_tx_batch`; programs not found stay in
+    /// `search_for`.
+    ///
+    /// Returns true iff every program was found.
+    ///
+    /// Used by speculative (early) execution, which must never load programs.
+    pub fn extract_without_loading(
+        &self,
+        search_for: &mut Vec<ProgramToLoad>,
+        loaded_programs_for_tx_batch: &mut ProgramCacheForTxBatch,
+        program_runtime_environment_for_execution: &ProgramRuntimeEnvironment,
+    ) -> bool {
+        let cooperative_loading_task = self.extract_inner(
+            search_for,
+            loaded_programs_for_tx_batch,
+            program_runtime_environment_for_execution,
+            false, // increment_usage_counter
+            false, // count_hits_and_misses
+            false, // allow_loading
+        );
+        debug_assert!(cooperative_loading_task.is_none());
+        search_for.is_empty()
+    }
+
+    fn extract_inner(
+        &self,
+        search_for: &mut Vec<ProgramToLoad>,
+        loaded_programs_for_tx_batch: &mut ProgramCacheForTxBatch,
+        program_runtime_environment_for_execution: &ProgramRuntimeEnvironment,
+        increment_usage_counter: bool,
+        count_hits_and_misses: bool,
+        allow_loading: bool,
+    ) -> Option<Pubkey> {
         debug_assert!(self.fork_graph.is_some());
         let fork_graph = self.fork_graph.as_ref().unwrap().upgrade().unwrap();
         let locked_fork_graph = fork_graph.read().unwrap();
@@ -698,9 +744,13 @@ impl<FG: ForkGraph> ProgramCache<FG> {
                                 } else {
                                     continue;
                                 };
-                                entry.update_access_slot(
-                                    loaded_programs_for_tx_batch.slot.min(self.latest_root_slot),
-                                );
+                                if allow_loading {
+                                    entry.update_access_slot(
+                                        loaded_programs_for_tx_batch
+                                            .slot
+                                            .min(self.latest_root_slot),
+                                    );
+                                }
                                 if increment_usage_counter {
                                     entry_to_return.stats.uses.fetch_add(1, Ordering::Relaxed);
                                 }
@@ -711,7 +761,7 @@ impl<FG: ForkGraph> ProgramCache<FG> {
                             }
                         }
                     }
-                    if cooperative_loading_task.is_none() {
+                    if allow_loading && cooperative_loading_task.is_none() {
                         let mut loading_entries = loading_entries.lock().unwrap();
                         let entry = loading_entries.entry(*program_to_load.program_id);
                         if let Entry::Vacant(entry) = entry {
@@ -3914,6 +3964,74 @@ pub(crate) mod tests {
         cache.extract(&mut search_for, &mut extracted, &env, true, true);
         assert_eq!(extracted.entries.len(), 2);
         assert_eq!(cache.stats.hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn test_extract_without_loading() {
+        let (mut cache, _fork_graph) = new_test_cache_with_fork_graph(BlockRelation::Ancestor);
+        let env = get_mock_program_runtime_environment();
+        let found = Pubkey::new_unique();
+        let missing = Pubkey::new_unique();
+        let entry = new_test_entry_with_owner(
+            100,
+            ProgramCacheEntryOwner::LoaderV3,
+            new_loaded_entry(env.clone()),
+        );
+        cache.assign_program(&env, found, 100, Arc::clone(&entry));
+        let access_slot_before = entry.latest_access_slot.load(Ordering::Relaxed);
+        let loading_entries_len = |cache: &ProgramCache<TestForkGraph>| match &cache.index {
+            IndexImplementation::V1 {
+                loading_entries, ..
+            } => loading_entries.lock().unwrap().len(),
+        };
+
+        // Everything cached: found, and nothing in the cache's bookkeeping changes.
+        let mut search_for = vec![ProgramToLoad {
+            program_id: &found,
+            loader: ProgramCacheEntryOwner::LoaderV3,
+            deployment_slot: 100,
+        }];
+        let mut extracted = ProgramCacheForTxBatch::new(200);
+        assert!(cache.extract_without_loading(&mut search_for, &mut extracted, &env));
+        assert!(search_for.is_empty());
+        assert!(Arc::ptr_eq(extracted.entries.get(&found).unwrap(), &entry));
+        assert_eq!(entry.stats.uses.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            entry.latest_access_slot.load(Ordering::Relaxed),
+            access_slot_before
+        );
+
+        // One missing: reported as not found, left in `search_for`, and no
+        // cooperative loading task is registered for it.
+        let mut search_for = vec![
+            ProgramToLoad {
+                program_id: &found,
+                loader: ProgramCacheEntryOwner::LoaderV3,
+                deployment_slot: 100,
+            },
+            ProgramToLoad {
+                program_id: &missing,
+                loader: ProgramCacheEntryOwner::LoaderV3,
+                deployment_slot: 0,
+            },
+        ];
+        let mut extracted = ProgramCacheForTxBatch::new(200);
+        assert!(!cache.extract_without_loading(&mut search_for, &mut extracted, &env));
+        assert_eq!(
+            search_for
+                .iter()
+                .map(|program_to_load| *program_to_load.program_id)
+                .collect::<Vec<_>>(),
+            vec![missing]
+        );
+        assert_eq!(loading_entries_len(&cache), 0);
+        assert_eq!(cache.stats.hits.load(Ordering::Relaxed), 0);
+        assert_eq!(cache.stats.misses.load(Ordering::Relaxed), 0);
+
+        // A normal extract afterwards still gets the loading task.
+        let task = cache.extract(&mut search_for, &mut extracted, &env, true, true);
+        assert_eq!(task, Some(missing));
+        assert_eq!(loading_entries_len(&cache), 1);
     }
 
     #[test]

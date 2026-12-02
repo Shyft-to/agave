@@ -1,5 +1,6 @@
 use {
     crate::{
+        account_saver::collect_accounts_to_store,
         bank::{Bank, TransactionBalancesSet},
         bank_utils,
         dependency_tracker::DependencyTracker,
@@ -9,19 +10,27 @@ use {
         vote_sender_types::{ReplayVoteSendType, ReplayVoteSender},
     },
     log::{trace, warn},
+    solana_account::{AccountSharedData, ReadableAccount as _},
     solana_clock::{BankId, Slot},
     solana_cost_model::{cost_model::CostModel, transaction_cost::TransactionCost},
+    solana_fee_structure::FeeDetails,
     solana_measure::measure::Measure,
     solana_pubkey::Pubkey,
     solana_runtime_transaction::transaction_with_meta::{TransactionWithMeta, writable_accounts},
+    solana_sdk_ids::{bpf_loader, bpf_loader_deprecated, bpf_loader_upgradeable, loader_v4},
     solana_signature::Signature,
     solana_svm::{
         transaction_commit_result::{
             TransactionCommitResult, TransactionCommitResultExtensions as _,
         },
+        transaction_processing_result::{
+            ProcessedTransaction, TransactionProcessingResult,
+            TransactionProcessingResultExtensions as _,
+        },
         transaction_processor::ExecutionRecordingConfig,
     },
     solana_svm_timings::{ExecuteTimingType, ExecuteTimings},
+    solana_svm_transaction::svm_message::SVMMessage,
     solana_transaction::sanitized::SanitizedTransaction,
     solana_transaction_error::{TransactionError, TransactionResult},
     solana_transaction_status::token_balances::TransactionTokenBalancesSet,
@@ -64,6 +73,209 @@ pub(crate) fn record_committed_accounts<'a>(addresses: impl IntoIterator<Item = 
         if let Some(captured) = captured {
             captured.clear();
             captured.extend(addresses.into_iter().copied());
+        }
+    });
+}
+
+/// What committing one transaction does to the bank: the accounts it stores and
+/// the result recorded for it.
+///
+/// Used to compare a speculative (early) execution with the one replay
+/// actually commits. Equal effects alone do not make two executions
+/// interchangeable for commit: commit also applies the transaction's
+/// accounts-data-size delta, which depends on the sizes the execution read and
+/// is not part of this struct. A speculative result is only valid if, in
+/// addition, none of the accounts it read was bumped (see `version_bump_set`)
+/// since it read them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransactionEffects {
+    /// Accounts the commit stores, in commit order.
+    pub stored: Vec<(Pubkey, AccountSharedData)>,
+    pub status: TransactionResult<()>,
+    pub executed_units: u64,
+    pub fee_details: FeeDetails,
+    pub loaded_accounts_data_size: u32,
+}
+
+/// The effects committing `processing_result` for `tx` would have, or `None`
+/// if the transaction was not processed (nothing would be committed; this
+/// includes a speculative execution aborted with
+/// `TransactionError::ProgramCacheHitMaxLimit`).
+///
+/// `stored` is computed with `collect_accounts_to_store`, the same function
+/// `Bank::commit_transactions` uses.
+pub fn transaction_effects(
+    tx: &impl SVMMessage,
+    processing_result: &TransactionProcessingResult,
+) -> Option<TransactionEffects> {
+    let processed_tx = processing_result.processed_transaction()?;
+    let (stored, _) = collect_accounts_to_store(
+        std::slice::from_ref(tx),
+        &None::<Vec<&SanitizedTransaction>>,
+        std::slice::from_ref(processing_result),
+    );
+    Some(TransactionEffects {
+        stored: stored
+            .into_iter()
+            .map(|(address, account)| (*address, account.clone()))
+            .collect(),
+        status: processed_tx.status(),
+        executed_units: processed_tx.executed_units(),
+        fee_details: processed_tx.fee_details(),
+        loaded_accounts_data_size: processed_tx.loaded_accounts_data_size(),
+    })
+}
+
+/// Loaders whose write-locked accounts may change program state (the program
+/// cache) without the account itself being stored, e.g. a program upgrade,
+/// close or extend.
+fn is_loader(owner: &Pubkey) -> bool {
+    bpf_loader_upgradeable::check_id(owner)
+        || loader_v4::check_id(owner)
+        || bpf_loader::check_id(owner)
+        || bpf_loader_deprecated::check_id(owner)
+}
+
+/// The accounts whose version must be bumped once `processing_result` for
+/// `tx` is committed: any speculative execution of a later transaction that
+/// read one of them before the bump is stale. Sorted and deduplicated.
+///
+/// Deliberately conservative:
+/// - not processed: nothing is committed, so nothing;
+/// - executed successfully: every stored account, the fee payer, every
+///   program the transaction modified, every write-locked account that is
+///   owned by a loader or executable after execution, and every write-locked
+///   account if the transaction modified any program (deploy, upgrade, close,
+///   extend, ...);
+/// - anything else (failed execution, fees-only, no-op): every write-locked
+///   account.
+///
+/// Only accounts are covered. A validator of speculative results must also
+/// treat as read the program data accounts of invoked upgradeable programs
+/// (read implicitly, without being in the account keys), and must not rely on
+/// this for status cache (`AlreadyProcessed`) checks.
+pub fn version_bump_set(
+    tx: &impl SVMMessage,
+    processing_result: &TransactionProcessingResult,
+) -> Vec<Pubkey> {
+    let Some(processed_tx) = processing_result.processed_transaction() else {
+        return Vec::new();
+    };
+    let all_writable = || writable_accounts(tx).copied();
+    let mut bumps: Vec<Pubkey> = match processed_tx {
+        ProcessedTransaction::Executed(executed_tx)
+            if executed_tx.execution_details.status.is_ok() =>
+        {
+            if executed_tx.programs_modified_by_tx.is_empty() {
+                let (stored, _) = collect_accounts_to_store(
+                    std::slice::from_ref(tx),
+                    &None::<Vec<&SanitizedTransaction>>,
+                    std::slice::from_ref(processing_result),
+                );
+                let loader_or_executable = executed_tx
+                    .loaded_transaction
+                    .accounts
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, (_, account))| {
+                        tx.is_writable(*index)
+                            && (is_loader(account.owner()) || account.executable())
+                    })
+                    .map(|(_, (address, _))| *address);
+                stored
+                    .into_iter()
+                    .map(|(address, _)| *address)
+                    .chain(std::iter::once(*tx.fee_payer()))
+                    .chain(loader_or_executable)
+                    .collect()
+            } else {
+                all_writable()
+                    .chain(executed_tx.programs_modified_by_tx.keys().copied())
+                    .collect()
+            }
+        }
+        ProcessedTransaction::Executed(_)
+        | ProcessedTransaction::FeesOnly(_)
+        | ProcessedTransaction::NoOp(_) => all_writable().collect(),
+    };
+    bumps.sort_unstable();
+    bumps.dedup();
+    bumps
+}
+
+/// Whether `tx` may be executed speculatively (early, never committed) on
+/// `bank`, i.e. whether it is cheap and simple enough to be worth it and safe
+/// to run while holding the bank's execution gate. False for:
+/// - simple vote transactions (rarely conflicting, not worth the work);
+/// - any transaction with a loader program among its account keys: invoking a
+///   loader, directly or through CPI, can verify and compile an ELF (deploy,
+///   upgrade, extend) and changes the program cache;
+/// - transactions whose compute budget cannot be determined or whose
+///   compute-unit limit exceeds `max_compute_unit_limit`, which bounds how long
+///   one speculative execution can take.
+pub fn is_speculation_candidate(
+    bank: &Bank,
+    tx: &impl TransactionWithMeta,
+    max_compute_unit_limit: u32,
+) -> bool {
+    if tx.is_simple_vote_transaction() || tx.account_keys().iter().any(is_loader) {
+        return false;
+    }
+    tx.transaction_configuration(&bank.feature_set)
+        .is_ok_and(|configuration| configuration.compute_unit_limit <= max_compute_unit_limit)
+}
+
+/// What one transaction's commit did, as captured by
+/// `enable_committed_effects_capture`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedTransactionEffects {
+    /// `None` if the transaction was not processed.
+    pub effects: Option<TransactionEffects>,
+    /// See `version_bump_set`.
+    pub version_bumps: Vec<Pubkey>,
+}
+
+thread_local! {
+    /// Per-transaction effects of the most recent `Bank::commit_transactions`
+    /// call on this thread, or `None` while capture is disabled (the default).
+    static COMMITTED_EFFECTS: RefCell<Option<Vec<CommittedTransactionEffects>>> =
+        const { RefCell::new(None) };
+}
+
+/// Starts capturing, on the current thread, the effects of each commit (see
+/// `take_committed_effects`). Independent of
+/// `enable_committed_accounts_capture`.
+pub fn enable_committed_effects_capture() {
+    COMMITTED_EFFECTS.with_borrow_mut(|captured| {
+        captured.get_or_insert_with(Vec::new);
+    });
+}
+
+/// Takes the per-transaction effects of the most recent commit on this
+/// thread, leaving the capture empty. Empty if capture is disabled or if
+/// nothing was committed since the last take.
+pub fn take_committed_effects() -> Vec<CommittedTransactionEffects> {
+    COMMITTED_EFFECTS
+        .with_borrow_mut(|captured| captured.as_mut().map(std::mem::take).unwrap_or_default())
+}
+
+/// Called by `Bank::commit_transactions`. Replaces the previous capture; a
+/// no-op unless capture is enabled on this thread.
+pub(crate) fn record_committed_effects(
+    txs: &[impl SVMMessage],
+    processing_results: &[TransactionProcessingResult],
+) {
+    COMMITTED_EFFECTS.with_borrow_mut(|captured| {
+        if let Some(captured) = captured {
+            captured.clear();
+            captured.extend(
+                txs.iter()
+                    .zip(processing_results)
+                    .map(|(tx, processing_result)| CommittedTransactionEffects {
+                        effects: transaction_effects(tx, processing_result),
+                        version_bumps: version_bump_set(tx, processing_result),
+                    }),
+            );
         }
     });
 }
@@ -340,18 +552,24 @@ mod tests {
             transaction_batch::OwnedOrBorrowed,
         },
         crossbeam_channel::bounded,
-        solana_account::AccountSharedData,
+        solana_account::{Account, AccountSharedData},
         solana_compute_budget::compute_budget_limits::MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES,
         solana_cost_model::{
             block_cost_limits::{INSTRUCTION_DATA_BYTES_COST, SIGNATURE_COST, WRITE_LOCK_UNITS},
             cost_tracker::CostTrackerLimits,
         },
         solana_hash::Hash,
+        solana_instruction::{AccountMeta, Instruction},
         solana_keypair::Keypair,
+        solana_leader_schedule::SlotLeader,
+        solana_native_token::LAMPORTS_PER_SOL,
         solana_pubkey::Pubkey,
+        solana_rent::Rent,
         solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
         solana_signer::Signer as _,
+        solana_system_interface::instruction as system_instruction,
         solana_system_transaction as system_transaction,
+        solana_transaction::Transaction,
         solana_transaction_error::TransactionError,
         std::{assert_matches, slice},
         test_case::test_matrix,
@@ -630,6 +848,600 @@ mod tests {
         };
         expected.sort();
         assert_eq!(captured, expected);
+    }
+
+    fn unlocked_batch<'a>(
+        bank: &'a Bank,
+        tx: &'a RuntimeTransaction<SanitizedTransaction>,
+    ) -> TransactionBatch<'a, 'a, RuntimeTransaction<SanitizedTransaction>> {
+        let mut batch = TransactionBatch::new(
+            vec![Ok(()); 1],
+            bank,
+            OwnedOrBorrowed::Borrowed(slice::from_ref(tx)),
+        );
+        batch.set_needs_unlock(false);
+        batch
+    }
+
+    fn speculate(
+        bank: &Bank,
+        tx: &RuntimeTransaction<SanitizedTransaction>,
+    ) -> crate::bank::LoadAndExecuteTransactionsOutput {
+        bank.speculatively_load_and_execute_transactions(
+            &unlocked_batch(bank, tx),
+            &mut ExecuteTimings::default(),
+        )
+        .unwrap()
+    }
+
+    /// Commits `tx` the way replay does and returns the captured effects.
+    fn commit_and_capture(
+        bank: &Arc<Bank>,
+        tx: &RuntimeTransaction<SanitizedTransaction>,
+    ) -> Vec<CommittedTransactionEffects> {
+        enable_committed_effects_capture();
+        let batch = TransactionBatchWithIndexes {
+            batch: unlocked_batch(bank, tx),
+            transaction_indexes: vec![],
+        };
+        let result = execute_batch(
+            &batch,
+            bank,
+            None,
+            None,
+            ReplayVoteSendType::VerifiedExecuted,
+            &mut ExecuteTimings::default(),
+            None,
+            None,
+        );
+        assert_eq!(result, Ok(()));
+        take_committed_effects()
+    }
+
+    #[test_matrix([true, false])]
+    fn test_speculative_execution_matches_commit(succeed: bool) {
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10 * LAMPORTS_PER_SOL);
+        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let recipient = Pubkey::new_unique();
+        let lamports = if succeed {
+            LAMPORTS_PER_SOL
+        } else {
+            100 * LAMPORTS_PER_SOL
+        };
+        let transfer = system_transaction::transfer(
+            &mint_keypair,
+            &recipient,
+            lamports,
+            bank.last_blockhash(),
+        );
+        let signature = transfer.signatures[0];
+        let tx = RuntimeTransaction::from_transaction_for_tests(transfer);
+        let mint_balance = bank.get_balance(&mint_keypair.pubkey());
+
+        let output = speculate(&bank, &tx);
+        assert_eq!(output.processing_results.len(), 1);
+        let speculative = transaction_effects(&tx, &output.processing_results[0]).unwrap();
+        assert_eq!(speculative.status.is_ok(), succeed);
+        let speculative_bumps = version_bump_set(&tx, &output.processing_results[0]);
+        drop(output);
+
+        // Nothing was committed.
+        assert_eq!(bank.get_balance(&mint_keypair.pubkey()), mint_balance);
+        assert_eq!(bank.get_balance(&recipient), 0);
+        assert_eq!(bank.transaction_count(), 0);
+        assert_eq!(bank.get_signature_status(&signature), None);
+
+        // Committing the same transaction has exactly the speculative effects.
+        let committed = commit_and_capture(&bank, &tx);
+        assert_eq!(
+            committed,
+            vec![CommittedTransactionEffects {
+                effects: Some(speculative),
+                version_bumps: speculative_bumps.clone(),
+            }]
+        );
+        assert_eq!(bank.transaction_count(), 1);
+        let mut expected_bumps = vec![mint_keypair.pubkey(), recipient];
+        expected_bumps.sort();
+        assert_eq!(speculative_bumps, expected_bumps);
+        assert!(take_committed_effects().is_empty());
+    }
+
+    #[test]
+    fn test_speculative_execution_refused_on_quiesced_bank() {
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10 * LAMPORTS_PER_SOL);
+        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let tx = RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
+            &mint_keypair,
+            &Pubkey::new_unique(),
+            LAMPORTS_PER_SOL,
+            bank.last_blockhash(),
+        ));
+        bank.quiesce_transaction_execution();
+        assert!(
+            bank.speculatively_load_and_execute_transactions(
+                &unlocked_batch(&bank, &tx),
+                &mut ExecuteTimings::default(),
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn test_committed_effects_capture_disabled_is_noop() {
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10 * LAMPORTS_PER_SOL);
+        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let tx = RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
+            &mint_keypair,
+            &Pubkey::new_unique(),
+            LAMPORTS_PER_SOL,
+            bank.last_blockhash(),
+        ));
+        let output = speculate(&bank, &tx);
+        record_committed_effects(slice::from_ref(&tx), &output.processing_results);
+        assert!(take_committed_effects().is_empty());
+    }
+
+    #[test]
+    fn test_version_bump_set_rules() {
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10 * LAMPORTS_PER_SOL);
+        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let payer = mint_keypair.pubkey();
+        // Write-locked by the transfers below but never modified by them.
+        let loader_owned = Pubkey::new_unique();
+        bank.store_account(
+            &loader_owned,
+            &AccountSharedData::new(LAMPORTS_PER_SOL, 0, &bpf_loader_upgradeable::id()),
+        );
+        let untouched = Pubkey::new_unique();
+        bank.store_account(
+            &untouched,
+            &AccountSharedData::new(LAMPORTS_PER_SOL, 0, &solana_sdk_ids::system_program::id()),
+        );
+        let recipient = Pubkey::new_unique();
+        let transfer_with_extra_writable_accounts = |lamports: u64| {
+            let mut instruction = system_instruction::transfer(&payer, &recipient, lamports);
+            instruction.accounts.extend([
+                AccountMeta::new(loader_owned, false),
+                AccountMeta::new(untouched, false),
+            ]);
+            RuntimeTransaction::from_transaction_for_tests(Transaction::new_signed_with_payer(
+                &[instruction],
+                Some(&payer),
+                &[&mint_keypair],
+                bank.last_blockhash(),
+            ))
+        };
+        let sorted = |mut keys: Vec<Pubkey>| {
+            keys.sort();
+            keys
+        };
+
+        // Successful: stored accounts, the fee payer and the write-locked
+        // loader-owned account, but not the untouched system account.
+        let tx = transfer_with_extra_writable_accounts(LAMPORTS_PER_SOL);
+        let output = speculate(&bank, &tx);
+        let result = &output.processing_results[0];
+        assert_eq!(result.flattened_result(), Ok(()));
+        let stored: Vec<_> = transaction_effects(&tx, result)
+            .unwrap()
+            .stored
+            .into_iter()
+            .map(|(address, _)| address)
+            .collect();
+        assert_eq!(sorted(stored), sorted(vec![payer, recipient]));
+        assert_eq!(
+            version_bump_set(&tx, result),
+            sorted(vec![payer, recipient, loader_owned])
+        );
+
+        // Failed execution: every write-locked account.
+        let tx = transfer_with_extra_writable_accounts(100 * LAMPORTS_PER_SOL);
+        let output = speculate(&bank, &tx);
+        let result = &output.processing_results[0];
+        assert_matches!(result, Ok(ProcessedTransaction::Executed(_)));
+        assert!(result.flattened_result().is_err());
+        assert_eq!(
+            version_bump_set(&tx, result),
+            sorted(vec![payer, recipient, loader_owned, untouched])
+        );
+
+        // Fees only (the invoked program does not exist): every write-locked
+        // account, although only the fee payer is stored.
+        let tx =
+            RuntimeTransaction::from_transaction_for_tests(Transaction::new_signed_with_payer(
+                &[Instruction::new_with_bytes(
+                    Pubkey::new_unique(),
+                    &[],
+                    vec![AccountMeta::new(untouched, false)],
+                )],
+                Some(&payer),
+                &[&mint_keypair],
+                bank.last_blockhash(),
+            ));
+        let output = speculate(&bank, &tx);
+        let result = &output.processing_results[0];
+        assert_matches!(result, Ok(ProcessedTransaction::FeesOnly(_)));
+        let effects = transaction_effects(&tx, result).unwrap();
+        assert_eq!(
+            effects
+                .stored
+                .iter()
+                .map(|(address, _)| *address)
+                .collect::<Vec<_>>(),
+            vec![payer]
+        );
+        assert_eq!(
+            version_bump_set(&tx, result),
+            sorted(vec![payer, untouched])
+        );
+
+        // Not processed: nothing would be committed, so nothing to bump.
+        let tx = RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
+            &mint_keypair,
+            &recipient,
+            1,
+            Hash::default(),
+        ));
+        let output = speculate(&bank, &tx);
+        let result = &output.processing_results[0];
+        assert_eq!(
+            result.as_ref().err(),
+            Some(&TransactionError::BlockhashNotFound)
+        );
+        assert_eq!(transaction_effects(&tx, result), None);
+        assert!(version_bump_set(&tx, result).is_empty());
+
+        // None of the speculative executions changed the bank.
+        assert_eq!(bank.transaction_count(), 0);
+        assert_eq!(bank.get_balance(&recipient), 0);
+    }
+
+    #[test]
+    fn test_version_bump_set_noop() {
+        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10 * LAMPORTS_PER_SOL);
+        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        // SIMD-0290: an unfunded fee payer makes the transaction a no-op.
+        let unfunded = Keypair::new();
+        let recipient = Pubkey::new_unique();
+        let tx = RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
+            &unfunded,
+            &recipient,
+            1,
+            bank.last_blockhash(),
+        ));
+        let output = speculate(&bank, &tx);
+        let result = &output.processing_results[0];
+        assert_matches!(result, Ok(ProcessedTransaction::NoOp(_)));
+        let effects = transaction_effects(&tx, result).unwrap();
+        assert!(effects.stored.is_empty());
+        assert_eq!(effects.status, Err(TransactionError::AccountNotFound));
+        let mut expected = vec![unfunded.pubkey(), recipient];
+        expected.sort();
+        assert_eq!(version_bump_set(&tx, result), expected);
+    }
+
+    #[test]
+    fn test_speculative_batch_matches_commit() {
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10 * LAMPORTS_PER_SOL);
+        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        // The second transaction spends what the first one transfers.
+        let middle = Keypair::new();
+        let recipient = Pubkey::new_unique();
+        let txs = [
+            system_transaction::transfer(
+                &mint_keypair,
+                &middle.pubkey(),
+                LAMPORTS_PER_SOL,
+                bank.last_blockhash(),
+            ),
+            system_transaction::transfer(
+                &middle,
+                &recipient,
+                LAMPORTS_PER_SOL / 2,
+                bank.last_blockhash(),
+            ),
+        ]
+        .map(RuntimeTransaction::from_transaction_for_tests);
+        let mut batch =
+            TransactionBatch::new(vec![Ok(()); 2], &bank, OwnedOrBorrowed::Borrowed(&txs));
+        batch.set_needs_unlock(false);
+
+        let output = bank
+            .speculatively_load_and_execute_transactions(&batch, &mut ExecuteTimings::default())
+            .unwrap();
+        let speculative: Vec<_> = txs
+            .iter()
+            .zip(&output.processing_results)
+            .map(|(tx, result)| CommittedTransactionEffects {
+                effects: transaction_effects(tx, result),
+                version_bumps: version_bump_set(tx, result),
+            })
+            .collect();
+        drop(output);
+        assert!(speculative.iter().all(|committed| {
+            committed
+                .effects
+                .as_ref()
+                .is_some_and(|effects| effects.status.is_ok())
+        }));
+        assert_eq!(bank.get_balance(&recipient), 0);
+
+        enable_committed_effects_capture();
+        let batch = TransactionBatchWithIndexes {
+            batch,
+            transaction_indexes: vec![],
+        };
+        let result = execute_batch(
+            &batch,
+            &bank,
+            None,
+            None,
+            ReplayVoteSendType::VerifiedExecuted,
+            &mut ExecuteTimings::default(),
+            None,
+            None,
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(take_committed_effects(), speculative);
+        assert_eq!(bank.get_balance(&recipient), LAMPORTS_PER_SOL / 2);
+    }
+
+    #[test]
+    fn test_version_bump_set_program_upgrade() {
+        let GenesisConfigInfo {
+            mut genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10 * LAMPORTS_PER_SOL);
+        // The test program is SBPFv0, and the upgrade deploys it again.
+        for feature_id in [
+            agave_feature_set::disable_sbpf_v0_execution::id(),
+            agave_feature_set::reenable_sbpf_v0_execution::id(),
+            agave_feature_set::disable_sbpf_v0_v1_v2_deployment::id(),
+        ] {
+            genesis_config.accounts.remove(&feature_id);
+        }
+        let (root_bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let elf = include_bytes!("../../programs/bpf_loader/test_elfs/out/noop_aligned.so");
+        let authority = Keypair::new();
+        let program_id = crate::loader_utils::create_program_with_elf(
+            &root_bank,
+            &bpf_loader_upgradeable::id(),
+            &authority.pubkey(),
+            elf,
+        );
+        root_bank.fill_bank_with_ticks_for_tests();
+        let bank =
+            Bank::new_from_parent_with_bank_forks(&bank_forks, root_bank, SlotLeader::default(), 1);
+        // Get the program into the program cache, so the speculative
+        // execution below is not aborted for a cache miss.
+        assert_eq!(
+            bank.process_transaction(&Transaction::new_signed_with_payer(
+                &[Instruction::new_with_bytes(program_id, &[], vec![])],
+                Some(&mint_keypair.pubkey()),
+                &[&mint_keypair],
+                bank.last_blockhash(),
+            )),
+            Ok(())
+        );
+
+        let buffer = crate::loader_utils::create_buffer_with_elf(&bank, &authority.pubkey(), elf);
+        let tx =
+            RuntimeTransaction::from_transaction_for_tests(Transaction::new_signed_with_payer(
+                &[solana_loader_v3_interface::instruction::upgrade(
+                    &program_id,
+                    &buffer,
+                    &authority.pubkey(),
+                    &mint_keypair.pubkey(),
+                )],
+                Some(&mint_keypair.pubkey()),
+                &[&mint_keypair, &authority],
+                bank.last_blockhash(),
+            ));
+        let output = speculate(&bank, &tx);
+        let result = &output.processing_results[0];
+        assert_eq!(result.flattened_result(), Ok(()));
+        let executed_tx = result.as_ref().unwrap().executed_transaction().unwrap();
+        assert!(
+            executed_tx
+                .programs_modified_by_tx
+                .contains_key(&program_id)
+        );
+
+        // A program was modified: every write-locked account and the program.
+        let mut expected: Vec<Pubkey> = writable_accounts(&tx)
+            .copied()
+            .chain(std::iter::once(program_id))
+            .collect();
+        expected.sort();
+        expected.dedup();
+        assert_eq!(version_bump_set(&tx, result), expected);
+        let speculative = transaction_effects(&tx, result).unwrap();
+        drop(output);
+
+        assert_eq!(
+            commit_and_capture(&bank, &tx),
+            vec![CommittedTransactionEffects {
+                effects: Some(speculative),
+                version_bumps: expected,
+            }]
+        );
+    }
+
+    #[test]
+    fn test_speculative_execution_never_loads_programs() {
+        let GenesisConfigInfo {
+            mut genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10 * LAMPORTS_PER_SOL);
+        // The test program is SBPFv0.
+        genesis_config
+            .accounts
+            .remove(&agave_feature_set::disable_sbpf_v0_execution::id());
+        genesis_config
+            .accounts
+            .remove(&agave_feature_set::reenable_sbpf_v0_execution::id());
+        let (root_bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let elf = include_bytes!("../../programs/bpf_loader/test_elfs/out/noop_aligned.so");
+        let program_id = Pubkey::new_unique();
+        root_bank.store_account(
+            &program_id,
+            &AccountSharedData::from(Account {
+                lamports: Rent::default().minimum_balance(elf.len()),
+                data: elf.to_vec(),
+                owner: bpf_loader::id(),
+                executable: true,
+                rent_epoch: 0,
+            }),
+        );
+        // Advance a slot so the program is effective.
+        root_bank.fill_bank_with_ticks_for_tests();
+        let bank =
+            Bank::new_from_parent_with_bank_forks(&bank_forks, root_bank, SlotLeader::default(), 1);
+        let invoke = |data: u8| {
+            Transaction::new_signed_with_payer(
+                &[Instruction::new_with_bytes(program_id, &[data], vec![])],
+                Some(&mint_keypair.pubkey()),
+                &[&mint_keypair],
+                bank.last_blockhash(),
+            )
+        };
+        let cached_versions = || {
+            bank.get_transaction_processor()
+                .global_program_cache
+                .read()
+                .unwrap()
+                .get_slot_versions_for_tests(&program_id)
+                .len()
+        };
+
+        // Not cached yet: the speculative execution is aborted as a whole
+        // instead of loading the program, and the cache is left untouched.
+        assert_eq!(cached_versions(), 0);
+        let tx = RuntimeTransaction::from_transaction_for_tests(invoke(0));
+        let output = speculate(&bank, &tx);
+        assert_eq!(
+            output
+                .processing_results
+                .iter()
+                .map(|result| result.as_ref().err().cloned())
+                .collect::<Vec<_>>(),
+            vec![Some(TransactionError::ProgramCacheHitMaxLimit)]
+        );
+        assert!(output.balance_collector.is_none());
+        assert_eq!(
+            transaction_effects(&tx, &output.processing_results[0]),
+            None
+        );
+        assert!(version_bump_set(&tx, &output.processing_results[0]).is_empty());
+        assert_eq!(cached_versions(), 0);
+        assert_eq!(bank.transaction_count(), 0);
+
+        // A normal execution loads it.
+        assert_eq!(bank.process_transaction(&invoke(0)), Ok(()));
+        assert_eq!(cached_versions(), 1);
+
+        // Now cached: the speculative execution runs it, and committing has
+        // the same effects.
+        let tx = RuntimeTransaction::from_transaction_for_tests(invoke(1));
+        let output = speculate(&bank, &tx);
+        let speculative = transaction_effects(&tx, &output.processing_results[0]).unwrap();
+        assert_eq!(speculative.status, Ok(()));
+        let committed = commit_and_capture(&bank, &tx);
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].effects.as_ref(), Some(&speculative));
+    }
+
+    #[test]
+    fn test_is_speculation_candidate() {
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10 * LAMPORTS_PER_SOL);
+        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let payer = mint_keypair.pubkey();
+        let signed = |instructions: &[Instruction]| {
+            RuntimeTransaction::from_transaction_for_tests(Transaction::new_signed_with_payer(
+                instructions,
+                Some(&payer),
+                &[&mint_keypair],
+                bank.last_blockhash(),
+            ))
+        };
+        let transfer = system_instruction::transfer(&payer, &Pubkey::new_unique(), 1);
+
+        // A plain transfer with the default budget is a candidate.
+        assert!(is_speculation_candidate(
+            &bank,
+            &signed(slice::from_ref(&transfer)),
+            400_000
+        ));
+
+        // Compute-unit limit above the cap.
+        let budget = |units| {
+            solana_compute_budget_interface::ComputeBudgetInstruction::set_compute_unit_limit(units)
+        };
+        let tx = signed(&[budget(400_001), transfer.clone()]);
+        assert!(!is_speculation_candidate(&bank, &tx, 400_000));
+        assert!(is_speculation_candidate(&bank, &tx, 400_001));
+
+        // A loader among the account keys, even only as an instruction account
+        // (as when a program reaches it through CPI).
+        for loader in [
+            bpf_loader_upgradeable::id(),
+            loader_v4::id(),
+            bpf_loader::id(),
+            bpf_loader_deprecated::id(),
+        ] {
+            let mut instruction = transfer.clone();
+            instruction
+                .accounts
+                .push(AccountMeta::new_readonly(loader, false));
+            assert!(
+                !is_speculation_candidate(&bank, &signed(&[instruction]), 400_000),
+                "{loader}"
+            );
+        }
+
+        // Simple vote transactions.
+        let node = Keypair::new();
+        let vote = Keypair::new();
+        let vote_tx = RuntimeTransaction::from_transaction_for_tests(
+            solana_vote::vote_transaction::new_vote_transaction(
+                vec![0],
+                Hash::default(),
+                bank.last_blockhash(),
+                &node,
+                &vote,
+                &vote,
+                None,
+            ),
+        );
+        assert!(vote_tx.is_simple_vote_transaction());
+        assert!(!is_speculation_candidate(&bank, &vote_tx, 400_000));
     }
 
     #[test]

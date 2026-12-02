@@ -1117,6 +1117,7 @@ impl TxExecutionGuard<'_> {
             timings,
             error_counters,
             processing_config,
+            false, // speculative
         )
     }
 
@@ -4247,6 +4248,74 @@ impl Bank {
         )
     }
 
+    /// Executes `batch` against this bank without committing it, as a
+    /// speculative (early) execution: the result is only for comparison and is
+    /// never committed.
+    ///
+    /// Compared to the execution done by replay:
+    /// - programs are never loaded (see
+    ///   `solana_svm::transaction_processor::with_speculative_execution`); a
+    ///   program missing from the program cache makes every result
+    ///   `Err(TransactionError::ProgramCacheHitMaxLimit)`;
+    /// - logs, return data, CPI and balances are not recorded, transaction logs
+    ///   are not collected and `transaction_debug_keys` are not logged.
+    ///
+    /// Nothing is stored and nothing is added to the status cache, the
+    /// transaction counters or the global program cache.
+    ///
+    /// Returns `None` if this bank no longer admits transaction execution
+    /// (it is being quiesced). Holds the bank's transaction execution gate for
+    /// the duration of the call, so the bank can't be retired meanwhile.
+    ///
+    /// Caller requirements:
+    /// - must not be called by a thread that already holds a
+    ///   `TxExecutionGuard` for this bank: taking the gate's read lock a second
+    ///   time can deadlock against a concurrent
+    ///   `quiesce_transaction_execution`;
+    /// - `batch` must not hold account locks on this bank (build it with
+    ///   `TransactionBatch::new` and `set_needs_unlock(false)`), otherwise real
+    ///   execution on this bank could fail with `AccountInUse`;
+    /// - pass `timings` separate from replay's, so speculative work is not
+    ///   reported as replay execution time;
+    /// - holding the gate delays `quiesce_transaction_execution` until the
+    ///   batch is done, so keep batches short: e.g. skip transactions with a
+    ///   large compute budget and transactions that invoke a loader (a
+    ///   deploy, upgrade or extend still verifies and compiles the new ELF
+    ///   inside the transaction).
+    pub fn speculatively_load_and_execute_transactions(
+        &self,
+        batch: &TransactionBatch<impl TransactionWithMeta>,
+        timings: &mut ExecuteTimings,
+    ) -> Option<LoadAndExecuteTransactionsOutput> {
+        debug_assert!(
+            !batch.needs_unlock(),
+            "speculative batches must not hold account locks"
+        );
+        let execution_guard = self.try_enter_transaction_execution()?;
+        let output = solana_svm::transaction_processor::with_speculative_execution(|| {
+            self.do_load_and_execute_transactions(
+                batch,
+                self.max_processing_age(),
+                timings,
+                &mut TransactionErrorMetrics::default(),
+                TransactionProcessingConfig {
+                    account_overrides: None,
+                    log_messages_bytes_limit: None,
+                    limit_to_load_programs: false,
+                    recording_config: ExecutionRecordingConfig::new_single_setting(false),
+                    drop_on_failure: false,
+                    all_or_nothing: false,
+                    strict_nonce_size_check: false,
+                    drop_noop_transactions: false,
+                    drop_bail_out_transactions: false,
+                },
+                true, // speculative
+            )
+        });
+        drop(execution_guard);
+        Some(output)
+    }
+
     fn do_load_and_execute_transactions(
         &self,
         batch: &TransactionBatch<impl TransactionWithMeta>,
@@ -4254,6 +4323,7 @@ impl Bank {
         timings: &mut ExecuteTimings,
         error_counters: &mut TransactionErrorMetrics,
         processing_config: TransactionProcessingConfig,
+        speculative: bool,
     ) -> LoadAndExecuteTransactionsOutput {
         let sanitized_txs = batch.sanitized_transactions();
 
@@ -4307,9 +4377,13 @@ impl Bank {
         // Accumulate the transaction batch execution timings.
         timings.accumulate(&sanitized_output.execute_timings);
 
-        let ((), collect_logs_us) =
-            measure_us!(self.collect_logs(sanitized_txs, &sanitized_output.processing_results));
-        timings.saturating_add_in_place(ExecuteTimingType::CollectLogsUs, collect_logs_us);
+        // Speculative results are never committed, so their logs must not be
+        // collected.
+        if !speculative {
+            let ((), collect_logs_us) =
+                measure_us!(self.collect_logs(sanitized_txs, &sanitized_output.processing_results));
+            timings.saturating_add_in_place(ExecuteTimingType::CollectLogsUs, collect_logs_us);
+        }
 
         let mut processed_counts = ProcessedTransactionCounts::default();
         let err_count = &mut error_counters.total;
@@ -4319,7 +4393,11 @@ impl Bank {
             .iter()
             .zip(sanitized_txs)
         {
-            if let Some(debug_keys) = &self.transaction_debug_keys {
+            if let Some(debug_keys) = self
+                .transaction_debug_keys
+                .as_ref()
+                .filter(|_| !speculative)
+            {
                 for key in tx.account_keys().iter() {
                     if debug_keys.contains(key) {
                         let result = processing_result.flattened_result();
@@ -4682,6 +4760,10 @@ impl Bank {
             ExecuteTimingType::UpdateTransactionStatuses,
             update_transaction_statuses_us,
         );
+
+        // A no-op unless this thread enabled the capture. Kept outside the
+        // measured sections above so it never shows up in their timings.
+        crate::transaction_execution::record_committed_effects(sanitized_txs, &processing_results);
 
         Self::create_commit_results(processing_results)
     }
