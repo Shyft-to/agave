@@ -1,0 +1,775 @@
+//! Shadow (speculative) replay, enabled with `AGAVE_SHADOW_REPLAY=1`.
+//!
+//! Transactions that are blocked on arrival (buffered behind a conflicting
+//! one) are also executed early on one speculation thread per scheduler
+//! ([`Speculator`]), against the bank being replayed. The early result is never
+//! committed: when a handler later executes the transaction for real, it checks
+//! whether any account the transaction locks changed in between ([`AccountVersions`]),
+//! commits as usual, and hands both results to the speculation thread, which
+//! compares them and counts `agave_shadow_replay_total{event}`.
+//!
+//! Safety properties (shadow mode must not be able to crash the node or touch
+//! the wrong bank):
+//! - Programs are never loaded by an early execution (see
+//!   `Bank::speculatively_load_and_execute_transactions`).
+//! - A block can't finish while early executions are in flight: before a
+//!   session ends, the scheduler thread waits until every request it handed
+//!   off this session was acknowledged ([`SchedulerSpeculation::wait_for_outstanding`]).
+//!   The speculation thread drops each request (and its bank reference) before
+//!   acknowledging it.
+//! - Early executions only run on the bank being replayed: each request
+//!   carries that session's bank, cannot outlive the session (above), and takes
+//!   the bank's execution gate (refused once the bank is being retired).
+//!
+//! Versions: every commit bumps the versions of the accounts it may have changed
+//! (`version_bump_set`) BEFORE the handler reports the task finished, with
+//! `Release`; an early execution reads the versions of all accounts its
+//! transaction locks with `Acquire` BEFORE loading anything. So if those
+//! versions are unchanged when the real execution starts, no commit changed any
+//! of those accounts between the early execution's loads and the real one.
+
+use {
+    crate::{CheckPoint, sleepless_testing},
+    crossbeam_channel::{Receiver, Sender, TryRecvError},
+    log::warn,
+    solana_metrics::pipeline_metrics::{
+        SHADOW_REPLAY_COMPARE_DROPPED, SHADOW_REPLAY_DURATION_US, SHADOW_REPLAY_QUEUE_FULL,
+        SHADOW_REPLAY_SESSION_END_WAIT_US, SHADOW_REPLAY_TOTAL,
+    },
+    solana_pubkey::Pubkey,
+    solana_runtime::{
+        bank::Bank,
+        transaction_execution::{
+            TransactionEffects, enable_committed_effects_capture, is_speculation_candidate,
+            take_committed_effects, transaction_effects,
+        },
+    },
+    solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
+    solana_svm_timings::ExecuteTimings,
+    solana_transaction_error::TransactionError,
+    solana_unified_scheduler_logic::{OrderedTaskId, Task},
+    std::{
+        collections::HashMap,
+        fmt,
+        sync::{
+            Arc, Mutex, MutexGuard, PoisonError, Weak,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        },
+        thread::sleep,
+        time::{Duration, Instant},
+    },
+};
+
+/// Environment variable enabling shadow replay (value `1`), read when the
+/// scheduler pool is created.
+pub(crate) const SHADOW_REPLAY_ENV: &str = "AGAVE_SHADOW_REPLAY";
+
+/// Whether `AGAVE_SHADOW_REPLAY=1` is set.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn shadow_replay_requested_by_env() -> bool {
+    std::env::var(SHADOW_REPLAY_ENV).is_ok_and(|value| value == "1")
+}
+
+/// Transactions with a higher compute-unit limit are not executed early; this
+/// bounds how long one early execution holds the bank's execution gate and
+/// delays the end of the block.
+pub(crate) const MAX_SPECULATIVE_COMPUTE_UNIT_LIMIT: u32 = 400_000;
+/// Requests waiting for the speculation thread; when full, new ones are
+/// counted as `queue_full` and skipped.
+pub(crate) const SPECULATION_QUEUE_CAPACITY: usize = 64;
+/// Comparisons waiting for the speculation thread; when full, new ones are
+/// counted as `compare_dropped` and skipped.
+pub(crate) const COMPARE_QUEUE_CAPACITY: usize = 1024;
+/// Bits of the version table index used in production (8 MiB of versions).
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) const PRODUCTION_VERSION_BITS: u32 = 20;
+
+// The speculation thread polls instead of blocking in recv(), so the scheduler
+// and handler threads never pay for waking it up (same design as the conflict
+// analyzer).
+const MIN_IDLE_SLEEP: Duration = Duration::from_micros(50);
+const MAX_IDLE_SLEEP: Duration = Duration::from_millis(1);
+
+/// At most this many `valid_mismatch` transactions are logged per process.
+const MAX_MISMATCH_LOGS: u64 = 100;
+static MISMATCH_LOGS: AtomicU64 = AtomicU64::new(0);
+
+/// Per-account version counters, shared by all schedulers of a pool, indexed
+/// by a hash of the address. Collisions only make results look stale, never
+/// valid.
+pub(crate) struct AccountVersions {
+    versions: Box<[AtomicU64]>,
+    /// `64 - bits`: the index is the top `bits` bits of the hash.
+    shift: u32,
+}
+
+impl fmt::Debug for AccountVersions {
+    // Not derived: the table has a million entries.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountVersions")
+            .field("len", &self.versions.len())
+            .finish()
+    }
+}
+
+impl AccountVersions {
+    /// `bits` in `1..=32`: the table has `2^bits` entries.
+    pub(crate) fn new(bits: u32) -> Self {
+        let bits = bits.clamp(1, 32);
+        Self {
+            versions: (0..1u64 << bits).map(|_| AtomicU64::new(0)).collect(),
+            shift: 64u32.saturating_sub(bits),
+        }
+    }
+
+    fn version(&self, address: &Pubkey) -> Option<&AtomicU64> {
+        // Fold all 32 bytes, then Fibonacci hashing (top bits of a
+        // multiplication), so addresses that differ anywhere spread evenly.
+        let folded = address
+            .to_bytes()
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|chunk| u64::from_le_bytes(*chunk))
+            .fold(0u64, |folded, word| folded ^ word);
+        let hash = folded.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        usize::try_from(hash.checked_shr(self.shift).unwrap_or(0))
+            .ok()
+            .and_then(|index| self.versions.get(index))
+    }
+
+    fn load(&self, address: &Pubkey) -> u64 {
+        self.version(address)
+            .map_or(0, |version| version.load(Ordering::Acquire))
+    }
+
+    /// Current versions of `addresses`, in order.
+    pub(crate) fn read(&self, addresses: &[Pubkey]) -> Vec<u64> {
+        addresses.iter().map(|address| self.load(address)).collect()
+    }
+
+    /// Whether `addresses` still have the `versions` read earlier.
+    pub(crate) fn unchanged(&self, addresses: &[Pubkey], versions: &[u64]) -> bool {
+        addresses.len() == versions.len()
+            && addresses
+                .iter()
+                .zip(versions)
+                .all(|(address, version)| self.load(address) == *version)
+    }
+
+    pub(crate) fn bump(&self, addresses: &[Pubkey]) {
+        for address in addresses {
+            if let Some(version) = self.version(address) {
+                version.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// The `event` label values of `agave_shadow_replay_total`; see its doc.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Event {
+    QueueFull,
+    Offered,
+    Cancelled,
+    TooLate,
+    Ineligible,
+    Refused,
+    CacheMiss,
+    NotProcessed,
+    Speculated,
+    ValidMatch,
+    ValidMismatch,
+    StaleMatch,
+    StaleMismatch,
+    CommittedUnprocessed,
+    CompareDropped,
+}
+
+const EVENT_COUNT: usize = 15;
+
+impl Event {
+    fn label(self) -> &'static str {
+        match self {
+            Self::QueueFull => "queue_full",
+            Self::Offered => "offered",
+            Self::Cancelled => "cancelled",
+            Self::TooLate => "too_late",
+            Self::Ineligible => "ineligible",
+            Self::Refused => "refused",
+            Self::CacheMiss => "cache_miss",
+            Self::NotProcessed => "not_processed",
+            Self::Speculated => "speculated",
+            Self::ValidMatch => "valid_match",
+            Self::ValidMismatch => "valid_mismatch",
+            Self::StaleMatch => "stale_match",
+            Self::StaleMismatch => "stale_mismatch",
+            Self::CommittedUnprocessed => "committed_unprocessed",
+            Self::CompareDropped => "compare_dropped",
+        }
+    }
+}
+
+/// Identifies a task within a session: its allocation plus its id, so a
+/// reused id can't be mistaken for another task.
+type TaskKey = (usize, OrderedTaskId);
+
+fn task_key(task: &Task) -> TaskKey {
+    (Arc::as_ptr(task) as usize, task.task_id())
+}
+
+/// Every account the scheduler locks for `transaction`: its account keys and
+/// implicit read locks (e.g. program data accounts).
+fn lock_set(transaction: &impl TransactionWithMeta) -> Vec<Pubkey> {
+    transaction
+        .account_keys()
+        .iter()
+        .chain(transaction.implicit_read_locks())
+        .copied()
+        .collect()
+}
+
+fn signature_of(transaction: &impl TransactionWithMeta) -> String {
+    transaction.signature().to_string()
+}
+
+/// An early execution's result, kept until the real execution.
+#[derive(Debug)]
+pub(crate) struct SpeculativeResult {
+    lock_set: Vec<Pubkey>,
+    /// Versions of `lock_set`, read before the early execution loaded anything.
+    versions: Vec<u64>,
+    effects: TransactionEffects,
+}
+
+#[derive(Debug)]
+enum Entry {
+    /// The early execution is running.
+    Pending,
+    Done(Box<SpeculativeResult>),
+    /// The real execution started; a late early execution is discarded.
+    Executed,
+}
+
+/// State shared by a scheduler's threads for the current session.
+pub(crate) struct Speculation {
+    versions: Arc<AccountVersions>,
+    table: Mutex<HashMap<TaskKey, Entry>>,
+    cancelled: AtomicBool,
+    counts: [AtomicU64; EVENT_COUNT],
+}
+
+impl fmt::Debug for Speculation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Speculation")
+            .field("cancelled", &self.cancelled)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Speculation {
+    fn new(versions: Arc<AccountVersions>) -> Self {
+        Self {
+            versions,
+            table: Mutex::default(),
+            cancelled: AtomicBool::new(false),
+            counts: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    fn table(&self) -> MutexGuard<'_, HashMap<TaskKey, Entry>> {
+        self.table.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn record(&self, event: Event) {
+        if let Some(count) = self.counts.get(event as usize) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        match event {
+            Event::QueueFull => SHADOW_REPLAY_QUEUE_FULL.inc(),
+            Event::CompareDropped => SHADOW_REPLAY_COMPARE_DROPPED.inc(),
+            event => SHADOW_REPLAY_TOTAL
+                .with_label_values(&[event.label()])
+                .inc(),
+        }
+    }
+
+    /// Events recorded by this scheduler's speculation (tests).
+    #[cfg(test)]
+    pub(crate) fn count(&self, event: Event) -> u64 {
+        self.counts
+            .get(event as usize)
+            .map_or(0, |count| count.load(Ordering::Relaxed))
+    }
+
+    /// Speculation thread: claims `key` for an early execution. False if the
+    /// real execution already started.
+    fn begin(&self, key: TaskKey) -> bool {
+        let mut table = self.table();
+        match table.get(&key) {
+            None => {
+                table.insert(key, Entry::Pending);
+                true
+            }
+            Some(Entry::Executed) => {
+                table.remove(&key);
+                false
+            }
+            Some(Entry::Pending | Entry::Done(_)) => false,
+        }
+    }
+
+    /// Speculation thread: stores the early result (or, with `None`, gives
+    /// up). True if it was stored, i.e. the real execution has not started.
+    fn finish(&self, key: TaskKey, result: Option<Box<SpeculativeResult>>) -> bool {
+        let mut table = self.table();
+        match (table.remove(&key), result) {
+            (Some(Entry::Pending), Some(result)) => {
+                table.insert(key, Entry::Done(result));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Handler thread, before the real execution: takes the early result, if
+    /// it is done, and makes any later one be discarded.
+    fn take_for_execution(&self, key: TaskKey) -> Option<Box<SpeculativeResult>> {
+        let mut table = self.table();
+        match table.insert(key, Entry::Executed) {
+            Some(Entry::Done(result)) => {
+                table.remove(&key);
+                Some(result)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// A request for an early execution.
+pub(crate) struct SpeculationRequest {
+    task: Task,
+    bank: Arc<Bank>,
+}
+
+/// An early result and the matching real one, to compare off the handlers.
+pub(crate) struct CompareJob {
+    task: Task,
+    speculative: Box<SpeculativeResult>,
+    valid: bool,
+    committed: Option<TransactionEffects>,
+}
+
+/// Creates the speculation parts of one scheduler: the shared state (kept by
+/// the thread manager), the scheduler thread's part, the handlers' part and the
+/// speculation thread's part.
+pub(crate) fn new_speculation(
+    versions: Arc<AccountVersions>,
+    bank: &Arc<Bank>,
+) -> (
+    Arc<Speculation>,
+    SchedulerSpeculation,
+    HandlerSpeculation,
+    Speculator,
+) {
+    let shared = Arc::new(Speculation::new(versions));
+    let (request_sender, request_receiver) = crossbeam_channel::bounded(SPECULATION_QUEUE_CAPACITY);
+    let (compare_sender, compare_receiver) = crossbeam_channel::bounded(COMPARE_QUEUE_CAPACITY);
+    let (ack_sender, ack_receiver) = crossbeam_channel::unbounded();
+    (
+        shared.clone(),
+        SchedulerSpeculation {
+            shared: shared.clone(),
+            requests: request_sender,
+            acks: ack_receiver,
+            bank: Arc::downgrade(bank),
+            outstanding: 0,
+        },
+        HandlerSpeculation {
+            shared: shared.clone(),
+            compares: compare_sender,
+        },
+        Speculator {
+            shared,
+            requests: request_receiver,
+            compares: compare_receiver,
+            acks: ack_sender,
+        },
+    )
+}
+
+/// The scheduler thread's part. Only a weak reference to the bank is kept, so
+/// a bank is never dropped on the scheduler thread.
+pub(crate) struct SchedulerSpeculation {
+    shared: Arc<Speculation>,
+    requests: Sender<SpeculationRequest>,
+    acks: Receiver<()>,
+    bank: Weak<Bank>,
+    outstanding: usize,
+}
+
+impl SchedulerSpeculation {
+    /// Hands a task that was buffered on arrival to the speculation thread,
+    /// without blocking.
+    pub(crate) fn offer(&mut self, task: Task) {
+        let Some(bank) = self.bank.upgrade() else {
+            return;
+        };
+        if self
+            .requests
+            .try_send(SpeculationRequest { task, bank })
+            .is_ok()
+        {
+            self.outstanding = self.outstanding.saturating_add(1);
+        } else {
+            self.shared.record(Event::QueueFull);
+        }
+    }
+
+    /// A new session started on `bank`.
+    pub(crate) fn set_bank(&mut self, bank: &Arc<Bank>) {
+        self.bank = Arc::downgrade(bank);
+    }
+
+    /// Blocks until every request handed off since the last call was
+    /// acknowledged, i.e. no early execution of this session is running or
+    /// queued and the speculation thread holds no reference to its bank. Must
+    /// be called before the session's result is sent, once all of the
+    /// session's tasks are done: requests not started yet are then useless and
+    /// skipped (`cancelled`).
+    pub(crate) fn wait_for_outstanding(&mut self) {
+        self.shared.cancelled.store(true, Ordering::Relaxed);
+        if self.outstanding == 0 {
+            return;
+        }
+        let start = Instant::now();
+        while self.outstanding > 0 {
+            if self.acks.recv().is_err() {
+                // The speculation thread is gone; nothing can be running.
+                break;
+            }
+            self.outstanding = self.outstanding.saturating_sub(1);
+        }
+        self.outstanding = 0;
+        SHADOW_REPLAY_SESSION_END_WAIT_US.observe(start.elapsed().as_micros() as f64);
+    }
+
+    /// After the session's result was sent: forgets the session's results.
+    pub(crate) fn reset_for_next_session(&self) {
+        self.shared.table().clear();
+        self.shared.cancelled.store(false, Ordering::Relaxed);
+    }
+}
+
+/// The handler threads' part.
+#[derive(Clone)]
+pub(crate) struct HandlerSpeculation {
+    shared: Arc<Speculation>,
+    compares: Sender<CompareJob>,
+}
+
+impl HandlerSpeculation {
+    /// Once per handler thread.
+    pub(crate) fn enable_capture(&self) {
+        enable_committed_effects_capture();
+    }
+
+    /// Before the real execution of `task`. Returns its early result, if any,
+    /// and whether it is still valid (no account it locks changed version).
+    /// Only tasks dispatched as blocked can have been executed early.
+    pub(crate) fn before_execution(
+        &self,
+        task: &Task,
+        blocked: bool,
+    ) -> Option<(Box<SpeculativeResult>, bool)> {
+        // Discard anything a commit outside the handler loop left behind.
+        drop(take_committed_effects());
+        if !blocked {
+            return None;
+        }
+        let speculative = self.shared.take_for_execution(task_key(task))?;
+        let valid = self
+            .shared
+            .versions
+            .unchanged(&speculative.lock_set, &speculative.versions);
+        Some((speculative, valid))
+    }
+
+    /// After the real execution and BEFORE the task is reported finished:
+    /// bumps the versions of what the commit may have changed. Returns the
+    /// comparison to submit (after the task is reported finished).
+    pub(crate) fn after_execution(
+        &self,
+        task: &Task,
+        speculated: Option<(Box<SpeculativeResult>, bool)>,
+    ) -> Option<CompareJob> {
+        let committed = take_committed_effects();
+        for transaction in &committed {
+            self.shared.versions.bump(&transaction.version_bumps);
+        }
+        let (speculative, valid) = speculated?;
+        Some(CompareJob {
+            task: task.clone(),
+            speculative,
+            valid,
+            committed: committed
+                .into_iter()
+                .next()
+                .and_then(|transaction| transaction.effects),
+        })
+    }
+
+    /// Non-blocking.
+    pub(crate) fn submit(&self, job: CompareJob) {
+        if self.compares.try_send(job).is_err() {
+            self.shared.record(Event::CompareDropped);
+        }
+    }
+}
+
+/// The speculation thread's part.
+pub(crate) struct Speculator {
+    shared: Arc<Speculation>,
+    requests: Receiver<SpeculationRequest>,
+    compares: Receiver<CompareJob>,
+    acks: Sender<()>,
+}
+
+impl Speculator {
+    /// The speculation thread's loop. Requests go before comparisons, so the
+    /// end of a block never waits behind comparisons. Exits once the scheduler
+    /// thread and all handler threads are gone.
+    pub(crate) fn run(self) {
+        let (mut requests_open, mut compares_open) = (true, true);
+        let mut idle_sleep = MIN_IDLE_SLEEP;
+        while requests_open || compares_open {
+            let mut worked = false;
+            if requests_open {
+                match self.requests.try_recv() {
+                    Ok(request) => {
+                        self.speculate(request);
+                        // The scheduler thread may be gone (abort); nothing to do then.
+                        let _ = self.acks.send(());
+                        worked = true;
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => requests_open = false,
+                }
+            }
+            if !worked && compares_open {
+                match self.compares.try_recv() {
+                    Ok(job) => {
+                        self.compare(job);
+                        worked = true;
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => compares_open = false,
+                }
+            }
+            if worked {
+                idle_sleep = MIN_IDLE_SLEEP;
+            } else if requests_open || compares_open {
+                sleep(idle_sleep);
+                idle_sleep = idle_sleep.saturating_mul(2).min(MAX_IDLE_SLEEP);
+            }
+        }
+    }
+
+    /// Consumes the request, so its bank reference is dropped before the
+    /// acknowledgement is sent.
+    fn speculate(&self, SpeculationRequest { task, bank }: SpeculationRequest) {
+        let task_id = task.task_id();
+        sleepless_testing::at(CheckPoint::SpeculationStarted(task_id));
+        self.shared.record(Event::Offered);
+        let event = self.do_speculate(&task, &bank);
+        self.shared.record(event);
+        drop((task, bank));
+        sleepless_testing::at(CheckPoint::Speculated(task_id));
+    }
+
+    fn do_speculate(&self, task: &Task, bank: &Bank) -> Event {
+        if self.shared.cancelled.load(Ordering::Relaxed) {
+            return Event::Cancelled;
+        }
+        let key = task_key(task);
+        if !self.shared.begin(key) {
+            return Event::TooLate;
+        }
+        let transaction = task.transaction();
+        if !is_speculation_candidate(bank, transaction, MAX_SPECULATIVE_COMPUTE_UNIT_LIMIT) {
+            self.shared.finish(key, None);
+            return Event::Ineligible;
+        }
+
+        // Read the versions BEFORE anything is loaded (see the module doc).
+        let lock_set = lock_set(transaction);
+        let versions = self.shared.versions.read(&lock_set);
+
+        let batch = bank.prepare_unlocked_batch_from_single_tx(transaction);
+        let start = Instant::now();
+        let output = bank
+            .speculatively_load_and_execute_transactions(&batch, &mut ExecuteTimings::default());
+        SHADOW_REPLAY_DURATION_US.observe(start.elapsed().as_micros() as f64);
+        drop(batch);
+
+        let Some(output) = output else {
+            self.shared.finish(key, None);
+            return Event::Refused;
+        };
+        let effects = match output.processing_results.first() {
+            Some(Err(TransactionError::ProgramCacheHitMaxLimit)) => {
+                self.shared.finish(key, None);
+                return Event::CacheMiss;
+            }
+            Some(result) => transaction_effects(transaction, result),
+            None => None,
+        };
+        let Some(effects) = effects else {
+            self.shared.finish(key, None);
+            return Event::NotProcessed;
+        };
+        let result = Box::new(SpeculativeResult {
+            lock_set,
+            versions,
+            effects,
+        });
+        if self.shared.finish(key, Some(result)) {
+            Event::Speculated
+        } else {
+            Event::TooLate
+        }
+    }
+
+    fn compare(&self, job: CompareJob) {
+        let CompareJob {
+            task,
+            speculative,
+            valid,
+            committed,
+        } = job;
+        let event = match committed {
+            None => Event::CommittedUnprocessed,
+            Some(committed) => match (valid, speculative.effects == committed) {
+                (true, true) => Event::ValidMatch,
+                (true, false) => Event::ValidMismatch,
+                (false, true) => Event::StaleMatch,
+                (false, false) => Event::StaleMismatch,
+            },
+        };
+        if event == Event::ValidMismatch
+            && MISMATCH_LOGS.fetch_add(1, Ordering::Relaxed) < MAX_MISMATCH_LOGS
+        {
+            warn!(
+                "shadow replay: an early execution judged valid differs from the committed one; \
+                 signature: {}",
+                signature_of(task.transaction())
+            );
+        }
+        self.shared.record(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_account_versions() {
+        let versions = AccountVersions::new(4);
+        let (a, b) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let read = versions.read(&[a, b]);
+        assert!(versions.unchanged(&[a, b], &read));
+        versions.bump(&[a]);
+        assert!(!versions.unchanged(&[a, b], &read));
+        assert!(!versions.unchanged(&[a], &read[..1]));
+        // Mismatched lengths are never valid.
+        assert!(!versions.unchanged(&[a, b], &read[..1]));
+        let read = versions.read(&[a, b]);
+        assert!(versions.unchanged(&[a, b], &read));
+        assert!(format!("{versions:?}").contains("16"));
+    }
+
+    #[test]
+    fn test_account_versions_spread_sequential_addresses() {
+        // `Pubkey::new_unique()` addresses differ only in a few bytes; they must still land in
+        // different slots (a shared slot makes unrelated accounts look modified).
+        let versions = AccountVersions::new(10);
+        let addresses: Vec<_> = (0..64).map(|_| Pubkey::new_unique()).collect();
+        let slots: std::collections::HashSet<_> = addresses
+            .iter()
+            .map(|address| versions.version(address).unwrap() as *const AtomicU64)
+            .collect();
+        assert!(slots.len() > 56, "{} distinct slots", slots.len());
+    }
+
+    fn dummy_task(task_id: OrderedTaskId) -> Task {
+        use {
+            solana_keypair::Keypair,
+            solana_runtime_transaction::runtime_transaction::ReplayTransaction,
+            solana_unified_scheduler_logic::{Capability, SchedulingStateMachine, UsageQueue},
+        };
+        let transaction = ReplayTransaction::from(solana_system_transaction::transfer(
+            &Keypair::new(),
+            &Pubkey::new_unique(),
+            1,
+            solana_hash::Hash::default(),
+        ));
+        SchedulingStateMachine::create_task(transaction, task_id, &mut |_| {
+            UsageQueue::new(&Capability::FifoQueueing)
+        })
+    }
+
+    // `FeeDetails` is not a dependency of this crate, so it can't be named here.
+    #[allow(clippy::default_trait_access)]
+    fn dummy_result() -> Box<SpeculativeResult> {
+        Box::new(SpeculativeResult {
+            lock_set: vec![],
+            versions: vec![],
+            effects: TransactionEffects {
+                stored: vec![],
+                status: Ok(()),
+                executed_units: 0,
+                fee_details: Default::default(),
+                loaded_accounts_data_size: 0,
+            },
+        })
+    }
+
+    #[test]
+    fn test_table_early_result_taken_by_real_execution() {
+        let speculation = Speculation::new(Arc::new(AccountVersions::new(4)));
+        let key = task_key(&dummy_task(0));
+        assert!(speculation.begin(key));
+        assert!(speculation.finish(key, Some(dummy_result())));
+        assert!(speculation.take_for_execution(key).is_some());
+        // Taken once only.
+        assert!(speculation.take_for_execution(key).is_none());
+    }
+
+    #[test]
+    fn test_table_real_execution_first() {
+        let speculation = Speculation::new(Arc::new(AccountVersions::new(4)));
+        // Real execution before the early one starts: the early one is skipped.
+        let key = task_key(&dummy_task(0));
+        assert!(speculation.take_for_execution(key).is_none());
+        assert!(!speculation.begin(key));
+        // Real execution while the early one runs: its result is discarded.
+        let key = task_key(&dummy_task(1));
+        assert!(speculation.begin(key));
+        assert!(speculation.take_for_execution(key).is_none());
+        assert!(!speculation.finish(key, Some(dummy_result())));
+        assert!(speculation.table().is_empty());
+    }
+
+    #[test]
+    fn test_table_same_task_id_different_task() {
+        let speculation = Speculation::new(Arc::new(AccountVersions::new(4)));
+        let (task, other) = (dummy_task(7), dummy_task(7));
+        assert!(speculation.begin(task_key(&task)));
+        assert!(speculation.finish(task_key(&task), Some(dummy_result())));
+        assert!(speculation.take_for_execution(task_key(&other)).is_none());
+        assert!(speculation.take_for_execution(task_key(&task)).is_some());
+    }
+    // The block-end wait (`wait_for_outstanding`) is tested end to end in
+    // `tests::test_shadow_replay_block_waits_for_early_execution` (lib.rs).
+}
