@@ -1,12 +1,15 @@
 //! Shadow (speculative) replay, enabled with `AGAVE_SHADOW_REPLAY=1`.
 //!
 //! Transactions that are blocked on arrival (buffered behind a conflicting
-//! one) are also executed early on one speculation thread per scheduler
-//! ([`Speculator`]), against the bank being replayed. The early result is never
-//! committed: when a handler later executes the transaction for real, it checks
-//! whether any account the transaction locks changed in between ([`AccountVersions`]),
-//! commits as usual, and hands both results to the speculation thread, which
-//! compares them and counts `agave_shadow_replay_total{event}`.
+//! one) are also executed early on a few speculation threads per scheduler
+//! ([`Speculator`]; `AGAVE_SHADOW_REPLAY_THREADS`, default
+//! [`DEFAULT_SPECULATION_THREADS`]), against the bank being replayed. They
+//! take requests from one shared queue, each request exactly once. The early
+//! result is never committed: when a handler later executes the transaction
+//! for real, it checks whether any account the transaction locks changed in
+//! between ([`AccountVersions`]), commits as usual, and hands both results to
+//! the speculation threads, which compare them and count
+//! `agave_shadow_replay_total{event}`.
 //!
 //! Safety properties (shadow mode must not be able to crash the node or touch
 //! the wrong bank):
@@ -15,9 +18,9 @@
 //! - A block can't finish while early executions are in flight: before a
 //!   session ends, the scheduler thread drains the requests still queued and
 //!   waits until every other request it handed off this session was
-//!   acknowledged ([`SchedulerSpeculation::wait_for_outstanding`]). The
+//!   acknowledged ([`SchedulerSpeculation::wait_for_outstanding`]). A
 //!   speculation thread drops each request (and its bank reference) before
-//!   acknowledging it.
+//!   acknowledging it, even if the early execution panics ([`AckOnDrop`]).
 //! - Early executions only run on the bank being replayed: each request
 //!   carries that session's bank, cannot outlive the session (above), and takes
 //!   the bank's execution gate (refused once the bank is being retired).
@@ -71,23 +74,58 @@ pub(crate) fn shadow_replay_requested_by_env() -> bool {
     std::env::var(SHADOW_REPLAY_ENV).is_ok_and(|value| value == "1")
 }
 
+/// Speculation threads per scheduler; see [`speculation_threads`].
+pub(crate) const SHADOW_REPLAY_THREADS_ENV: &str = "AGAVE_SHADOW_REPLAY_THREADS";
+pub(crate) const DEFAULT_SPECULATION_THREADS: usize = 4;
+pub(crate) const MAX_SPECULATION_THREADS: usize = 16;
+
+/// Speculation threads per scheduler for an `AGAVE_SHADOW_REPLAY_THREADS`
+/// value: a number clamped to `1..=MAX_SPECULATION_THREADS` (so `0` means 1;
+/// shadow replay is turned off with `AGAVE_SHADOW_REPLAY` instead), or
+/// [`DEFAULT_SPECULATION_THREADS`] if unset or not a number.
+pub(crate) fn speculation_threads(value: Option<&str>) -> usize {
+    value
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .map_or(DEFAULT_SPECULATION_THREADS, |threads| {
+            threads.clamp(1, MAX_SPECULATION_THREADS)
+        })
+}
+
+/// [`speculation_threads`] for the environment.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn speculation_threads_from_env() -> usize {
+    speculation_threads(std::env::var(SHADOW_REPLAY_THREADS_ENV).ok().as_deref())
+}
+
+/// A pool's shadow replay settings.
+#[derive(Debug)]
+pub(crate) struct ShadowReplayConfig {
+    /// Shared by all schedulers of the pool.
+    pub(crate) versions: Arc<AccountVersions>,
+    /// Speculation threads per scheduler, at least 1.
+    pub(crate) threads: usize,
+}
+
 /// Transactions with a higher compute-unit limit are not executed early; this
 /// bounds how long one early execution holds the bank's execution gate and
-/// delays the end of the block.
+/// delays the end of the block. With several speculation threads, the end of a
+/// block (and a bank's quiesce) can wait for up to one such execution per
+/// thread.
 pub(crate) const MAX_SPECULATIVE_COMPUTE_UNIT_LIMIT: u32 = 400_000;
-/// Requests waiting for the speculation thread; when full, new ones are
+/// Requests waiting for the speculation threads; when full, new ones are
 /// counted as `queue_full` and skipped.
 pub(crate) const SPECULATION_QUEUE_CAPACITY: usize = 64;
-/// Comparisons waiting for the speculation thread; when full, new ones are
+/// Comparisons waiting for the speculation threads; when full, new ones are
 /// counted as `compare_dropped` and skipped.
 pub(crate) const COMPARE_QUEUE_CAPACITY: usize = 1024;
 /// Bits of the version table index used in production (8 MiB of versions).
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) const PRODUCTION_VERSION_BITS: u32 = 20;
 
-// The speculation thread polls instead of blocking in recv(), so the scheduler
-// and handler threads never pay for waking it up (same design as the conflict
-// analyzer).
+// The speculation threads poll instead of blocking in recv(), so the scheduler
+// and handler threads never pay for waking them up (same design as the conflict
+// analyzer). An idle thread wakes up at most about 1000 times a second; idle
+// pooled schedulers keep their threads, so this applies to them too.
 const MIN_IDLE_SLEEP: Duration = Duration::from_micros(50);
 const MAX_IDLE_SLEEP: Duration = Duration::from_millis(1);
 
@@ -258,6 +296,9 @@ pub(crate) struct Speculation {
     table: Mutex<HashMap<TaskKey, Entry>>,
     cancelled: AtomicBool,
     counts: [AtomicU64; EVENT_COUNT],
+    /// Tests: the early execution of this task panics.
+    #[cfg(test)]
+    panic_on_task: Mutex<Option<OrderedTaskId>>,
 }
 
 impl fmt::Debug for Speculation {
@@ -275,6 +316,28 @@ impl Speculation {
             table: Mutex::default(),
             cancelled: AtomicBool::new(false),
             counts: std::array::from_fn(|_| AtomicU64::new(0)),
+            #[cfg(test)]
+            panic_on_task: Mutex::default(),
+        }
+    }
+
+    /// Tests: makes the early execution of `task_id` panic.
+    #[cfg(test)]
+    pub(crate) fn panic_on_task(&self, task_id: OrderedTaskId) {
+        *self
+            .panic_on_task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(task_id);
+    }
+
+    #[cfg(test)]
+    fn panic_if_requested(&self, task_id: OrderedTaskId) {
+        let requested = *self
+            .panic_on_task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if requested == Some(task_id) {
+            panic!("shadow replay test: the early execution of task {task_id} panics");
         }
     }
 
@@ -367,7 +430,7 @@ pub(crate) struct CompareJob {
 
 /// Creates the speculation parts of one scheduler: the shared state (kept by
 /// the thread manager), the scheduler thread's part, the handlers' part and the
-/// speculation thread's part.
+/// speculation threads' part (cloned for each thread).
 pub(crate) fn new_speculation(
     versions: Arc<AccountVersions>,
     bank: &Arc<Bank>,
@@ -412,13 +475,13 @@ pub(crate) fn new_speculation(
 /// a bank is never freed on the scheduler thread.
 ///
 /// Because this part holds a clone of the request receiver, `try_send` keeps
-/// succeeding even if the speculation thread is gone; such requests (at most
+/// succeeding even if the speculation threads are gone; such requests (at most
 /// `SPECULATION_QUEUE_CAPACITY`) are drained and counted as cancelled at block
 /// end.
 pub(crate) struct SchedulerSpeculation {
     shared: Arc<Speculation>,
     requests: Sender<SpeculationRequest>,
-    /// The request queue, to drain what the speculation thread has not taken
+    /// The request queue, to drain what the speculation threads have not taken
     /// at block end.
     queued: Receiver<SpeculationRequest>,
     acks: Receiver<()>,
@@ -427,7 +490,7 @@ pub(crate) struct SchedulerSpeculation {
 }
 
 impl SchedulerSpeculation {
-    /// Hands a task that was buffered on arrival to the speculation thread,
+    /// Hands a task that was buffered on arrival to the speculation threads,
     /// without blocking.
     pub(crate) fn offer(&mut self, task: Task) {
         let Some(bank) = self.bank.upgrade() else {
@@ -450,11 +513,11 @@ impl SchedulerSpeculation {
     }
 
     /// Makes sure no early execution of this session is running or queued and
-    /// the speculation thread holds no reference to its bank. Must be called
+    /// no speculation thread holds a reference to its bank. Must be called
     /// before the session's result is sent, once all of the session's tasks
     /// are done: requests not started yet are then useless, so they are
-    /// drained here (counted as offered and cancelled), and only the one being
-    /// executed, if any, is waited for.
+    /// drained here (counted as offered and cancelled), and only those being
+    /// executed (at most one per speculation thread) are waited for.
     pub(crate) fn wait_for_outstanding(&mut self) {
         self.shared.cancelled.store(true, Ordering::Relaxed);
         if self.outstanding == 0 {
@@ -474,7 +537,7 @@ impl SchedulerSpeculation {
         }
         while self.outstanding > 0 {
             if self.acks.recv().is_err() {
-                // The speculation thread is gone; nothing can be running.
+                // All speculation threads are gone; nothing can be running.
                 break;
             }
             self.outstanding = self.outstanding.saturating_sub(1);
@@ -560,7 +623,22 @@ impl HandlerSpeculation {
     }
 }
 
-/// The speculation thread's part.
+/// Acknowledges a request when dropped, including while a panic unwinds: with
+/// several speculation threads, a thread that panicked without acknowledging
+/// would make the end of the block wait forever (the other threads keep the
+/// acknowledgement channel open).
+struct AckOnDrop<'a>(&'a Sender<()>);
+
+impl Drop for AckOnDrop<'_> {
+    fn drop(&mut self) {
+        // The scheduler thread may be gone (abort); nothing to do then.
+        let _ = self.0.send(());
+    }
+}
+
+/// A speculation thread's part; each speculation thread of a scheduler runs a
+/// clone.
+#[derive(Clone)]
 pub(crate) struct Speculator {
     shared: Arc<Speculation>,
     requests: Receiver<SpeculationRequest>,
@@ -569,7 +647,7 @@ pub(crate) struct Speculator {
 }
 
 impl Speculator {
-    /// The speculation thread's loop. Requests go before comparisons, so the
+    /// A speculation thread's loop. Requests go before comparisons, so the
     /// end of a block never waits behind comparisons. Exits once the scheduler
     /// thread and all handler threads are gone.
     pub(crate) fn run(self) {
@@ -580,9 +658,13 @@ impl Speculator {
             if requests_open {
                 match self.requests.try_recv() {
                     Ok(request) => {
+                        let task_id = request.task.task_id();
+                        // Dropped after `speculate` dropped the request (and its bank), also
+                        // if it panics.
+                        let ack = AckOnDrop(&self.acks);
                         self.speculate(request);
-                        // The scheduler thread may be gone (abort); nothing to do then.
-                        let _ = self.acks.send(());
+                        drop(ack);
+                        sleepless_testing::at(CheckPoint::SpeculationAcked(task_id));
                         worked = true;
                     }
                     Err(TryRecvError::Empty) => {}
@@ -614,6 +696,8 @@ impl Speculator {
         let task_id = task.task_id();
         sleepless_testing::at(CheckPoint::SpeculationStarted(task_id));
         self.shared.record(Event::Offered);
+        #[cfg(test)]
+        self.shared.panic_if_requested(task_id);
         let event = self.do_speculate(&task, &bank);
         self.shared.record(event);
         drop((task, bank));
@@ -803,6 +887,35 @@ mod tests {
         assert!(speculation.take_for_execution(task_key(&other)).is_none());
         assert!(speculation.take_for_execution(task_key(&task)).is_some());
     }
+    #[test]
+    fn test_speculation_threads() {
+        assert_eq!(speculation_threads(None), DEFAULT_SPECULATION_THREADS);
+        assert_eq!(speculation_threads(Some("")), DEFAULT_SPECULATION_THREADS);
+        assert_eq!(
+            speculation_threads(Some("four")),
+            DEFAULT_SPECULATION_THREADS
+        );
+        assert_eq!(speculation_threads(Some("-1")), DEFAULT_SPECULATION_THREADS);
+        assert_eq!(speculation_threads(Some(" 2 ")), 2);
+        // 0 does not turn shadow replay off (that is AGAVE_SHADOW_REPLAY): one thread.
+        assert_eq!(speculation_threads(Some("0")), 1);
+        assert_eq!(speculation_threads(Some("1000")), MAX_SPECULATION_THREADS);
+    }
+
+    #[test]
+    fn test_ack_on_drop_acks_while_panicking() {
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ack = AckOnDrop(&sender);
+            panic!("shadow replay test: panic while holding an ack");
+        }));
+        assert!(result.is_err());
+        assert_eq!(receiver.try_recv(), Ok(()));
+        assert!(receiver.try_recv().is_err());
+    }
+
     // The block-end wait (`wait_for_outstanding`) is tested end to end in
-    // `tests::test_shadow_replay_block_waits_for_early_execution` (lib.rs).
+    // `tests::test_shadow_replay_block_waits_for_early_execution` and
+    // `tests::test_shadow_replay_block_waits_for_all_early_executions`, and a
+    // panicking speculation thread in `tests::test_shadow_replay_speculation_panic` (lib.rs).
 }
