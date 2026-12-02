@@ -408,6 +408,85 @@ pub static REPLAY_CONFLICT_ANALYZER_EVENTS_TOTAL: LazyLock<prometheus::IntCounte
 pub static REPLAY_CONFLICT_ANALYZER_DROPPED: LazyLock<IntCounter> =
     LazyLock::new(|| REPLAY_CONFLICT_ANALYZER_EVENTS_TOTAL.with_label_values(&["dropped"]));
 
+/// 1 when shadow replay (`AGAVE_SHADOW_REPLAY=1`) was enabled for the unified
+/// scheduler pool at startup, else 0.
+pub static SHADOW_REPLAY_ENABLED: LazyLock<prometheus::Gauge> = LazyLock::new(|| {
+    crate::prometheus_metrics::register_gauge(
+        "agave_shadow_replay_enabled",
+        "Whether shadow (speculative) replay is enabled on this node",
+    )
+});
+
+/// Shadow replay (`AGAVE_SHADOW_REPLAY=1`): transactions blocked on arrival
+/// behind a conflicting one are also executed early on a separate thread,
+/// never committed, and compared with the real execution. Labeled by `event`.
+///
+/// Speculation, one of these per request handed to the speculation thread:
+/// - `queue_full`: not handed over, the speculation queue was full (counted
+///   instead of `offered`);
+/// - `offered`: handed to the speculation thread;
+/// - `cancelled`: skipped because its block was already ending;
+/// - `too_late`: the real execution started before the speculation could
+///   start or finish; the result is discarded;
+/// - `ineligible`: vote transaction, a loader among its accounts, or a
+///   compute-unit limit above the cap (see `is_speculation_candidate`);
+/// - `refused`: the bank no longer admitted execution (being retired);
+/// - `cache_miss`: a program it needs was not in the program cache (early
+///   executions never load programs);
+/// - `not_processed`: the early execution did not process it (e.g. the
+///   duplicate or blockhash checks failed);
+/// - `speculated`: executed early; its result waits for the real execution.
+///
+/// Comparison, one per `speculated` transaction whose real execution
+/// committed:
+/// - `valid_match` / `valid_mismatch`: none of the accounts it locks changed
+///   version between the early and the real execution. `valid_match` is a
+///   transaction whose early result could have been committed; any
+///   `valid_mismatch` means the validity rule is wrong and must stay 0;
+/// - `stale_match` / `stale_mismatch`: an account it locks was changed in
+///   between (a true conflict), so the early result would have been discarded.
+///   `stale_match` shows how conservative the rule is;
+/// - `committed_unprocessed`: the real execution committed nothing to compare
+///   with (the block failed);
+/// - `compare_dropped`: the comparison queue was full; not compared.
+pub static SHADOW_REPLAY_TOTAL: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
+    crate::prometheus_metrics::register_int_counter_vec(
+        "agave_shadow_replay_total",
+        "Shadow (speculative) replay events",
+        &["event"],
+    )
+});
+
+/// `SHADOW_REPLAY_TOTAL{event="queue_full"}`, resolved once for the scheduler
+/// thread.
+pub static SHADOW_REPLAY_QUEUE_FULL: LazyLock<IntCounter> =
+    LazyLock::new(|| SHADOW_REPLAY_TOTAL.with_label_values(&["queue_full"]));
+
+/// `SHADOW_REPLAY_TOTAL{event="compare_dropped"}`, resolved once for the
+/// handler threads.
+pub static SHADOW_REPLAY_COMPARE_DROPPED: LazyLock<IntCounter> =
+    LazyLock::new(|| SHADOW_REPLAY_TOTAL.with_label_values(&["compare_dropped"]));
+
+/// Shadow replay: wall time of each early execution (check, load, execute; no
+/// commit), in microseconds. Compare with
+/// `agave_replay_task_duration_us{part="handle"}`.
+pub static SHADOW_REPLAY_DURATION_US: LazyLock<Histogram> = LazyLock::new(|| {
+    register_histogram(
+        "agave_shadow_replay_duration_us",
+        "Wall time of each shadow (speculative) execution, in microseconds",
+    )
+});
+
+/// Shadow replay: time a block's end waited for its outstanding early
+/// executions to be acknowledged, in microseconds; observed only for blocks
+/// that had some. This is the replay latency shadow replay adds per block.
+pub static SHADOW_REPLAY_SESSION_END_WAIT_US: LazyLock<Histogram> = LazyLock::new(|| {
+    register_histogram(
+        "agave_shadow_replay_session_end_wait_us",
+        "Time a block's end waited for outstanding shadow executions, in microseconds",
+    )
+});
+
 /// Time spent inside a Geyser plugin notify callback, labeled by
 /// `notifier`: `account_update`, `slot_status`, `deshred_transaction`,
 /// `transaction`.
@@ -872,6 +951,12 @@ mod tests {
         REPLAY_CONFLICT_WAIT_DURATION_US.with_label_values(&["blocked_true"]);
         REPLAY_CONFLICT_ANALYZER_EVENTS_TOTAL.with_label_values(&["reset"]);
         REPLAY_CONFLICT_ANALYZER_DROPPED.get();
+        SHADOW_REPLAY_ENABLED.get();
+        SHADOW_REPLAY_TOTAL.with_label_values(&["valid_match"]);
+        SHADOW_REPLAY_QUEUE_FULL.get();
+        SHADOW_REPLAY_COMPARE_DROPPED.get();
+        SHADOW_REPLAY_DURATION_US.observe(0.0);
+        SHADOW_REPLAY_SESSION_END_WAIT_US.observe(0.0);
 
         // Resolves all queue x part children of the replay task histogram.
         for (queue, children) in REPLAY_TASK_QUEUES
