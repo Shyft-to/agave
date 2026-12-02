@@ -13,9 +13,10 @@
 //! - Programs are never loaded by an early execution (see
 //!   `Bank::speculatively_load_and_execute_transactions`).
 //! - A block can't finish while early executions are in flight: before a
-//!   session ends, the scheduler thread waits until every request it handed
-//!   off this session was acknowledged ([`SchedulerSpeculation::wait_for_outstanding`]).
-//!   The speculation thread drops each request (and its bank reference) before
+//!   session ends, the scheduler thread drains the requests still queued and
+//!   waits until every other request it handed off this session was
+//!   acknowledged ([`SchedulerSpeculation::wait_for_outstanding`]). The
+//!   speculation thread drops each request (and its bank reference) before
 //!   acknowledging it.
 //! - Early executions only run on the bank being replayed: each request
 //!   carries that session's bank, cannot outlive the session (above), and takes
@@ -41,7 +42,7 @@ use {
         bank::Bank,
         transaction_execution::{
             TransactionEffects, enable_committed_effects_capture, is_speculation_candidate,
-            take_committed_effects, transaction_effects,
+            set_committed_effects_wanted, take_committed_effects, transaction_effects,
         },
     },
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
@@ -282,15 +283,19 @@ impl Speculation {
     }
 
     fn record(&self, event: Event) {
+        self.record_n(event, 1);
+    }
+
+    fn record_n(&self, event: Event, n: u64) {
         if let Some(count) = self.counts.get(event as usize) {
-            count.fetch_add(1, Ordering::Relaxed);
+            count.fetch_add(n, Ordering::Relaxed);
         }
         match event {
-            Event::QueueFull => SHADOW_REPLAY_QUEUE_FULL.inc(),
-            Event::CompareDropped => SHADOW_REPLAY_COMPARE_DROPPED.inc(),
+            Event::QueueFull => SHADOW_REPLAY_QUEUE_FULL.inc_by(n),
+            Event::CompareDropped => SHADOW_REPLAY_COMPARE_DROPPED.inc_by(n),
             event => SHADOW_REPLAY_TOTAL
                 .with_label_values(&[event.label()])
-                .inc(),
+                .inc_by(n),
         }
     }
 
@@ -381,6 +386,7 @@ pub(crate) fn new_speculation(
         SchedulerSpeculation {
             shared: shared.clone(),
             requests: request_sender,
+            queued: request_receiver.clone(),
             acks: ack_receiver,
             bank: Arc::downgrade(bank),
             outstanding: 0,
@@ -398,11 +404,23 @@ pub(crate) fn new_speculation(
     )
 }
 
-/// The scheduler thread's part. Only a weak reference to the bank is kept, so
-/// a bank is never dropped on the scheduler thread.
+/// The scheduler thread's part. Only a weak reference to the session's bank is
+/// kept between offers. The scheduler thread does drop strong references (a
+/// request whose `try_send` failed, and requests drained at block end), but
+/// never the last one: the replay stage and the handlers' `SchedulingContext`
+/// hold the bank for the whole session (and `BankWithScheduler` on abort), so
+/// a bank is never freed on the scheduler thread.
+///
+/// Because this part holds a clone of the request receiver, `try_send` keeps
+/// succeeding even if the speculation thread is gone; such requests (at most
+/// `SPECULATION_QUEUE_CAPACITY`) are drained and counted as cancelled at block
+/// end.
 pub(crate) struct SchedulerSpeculation {
     shared: Arc<Speculation>,
     requests: Sender<SpeculationRequest>,
+    /// The request queue, to drain what the speculation thread has not taken
+    /// at block end.
+    queued: Receiver<SpeculationRequest>,
     acks: Receiver<()>,
     bank: Weak<Bank>,
     outstanding: usize,
@@ -431,18 +449,29 @@ impl SchedulerSpeculation {
         self.bank = Arc::downgrade(bank);
     }
 
-    /// Blocks until every request handed off since the last call was
-    /// acknowledged, i.e. no early execution of this session is running or
-    /// queued and the speculation thread holds no reference to its bank. Must
-    /// be called before the session's result is sent, once all of the
-    /// session's tasks are done: requests not started yet are then useless and
-    /// skipped (`cancelled`).
+    /// Makes sure no early execution of this session is running or queued and
+    /// the speculation thread holds no reference to its bank. Must be called
+    /// before the session's result is sent, once all of the session's tasks
+    /// are done: requests not started yet are then useless, so they are
+    /// drained here (counted as offered and cancelled), and only the one being
+    /// executed, if any, is waited for.
     pub(crate) fn wait_for_outstanding(&mut self) {
         self.shared.cancelled.store(true, Ordering::Relaxed);
         if self.outstanding == 0 {
             return;
         }
         let start = Instant::now();
+        let mut drained = 0u64;
+        while let Ok(request) = self.queued.try_recv() {
+            sleepless_testing::at(CheckPoint::SpeculationDrained(request.task.task_id()));
+            drop(request);
+            drained = drained.saturating_add(1);
+            self.outstanding = self.outstanding.saturating_sub(1);
+        }
+        if drained > 0 {
+            self.shared.record_n(Event::Offered, drained);
+            self.shared.record_n(Event::Cancelled, drained);
+        }
         while self.outstanding > 0 {
             if self.acks.recv().is_err() {
                 // The speculation thread is gone; nothing can be running.
@@ -484,10 +513,14 @@ impl HandlerSpeculation {
     ) -> Option<(Box<SpeculativeResult>, bool)> {
         // Discard anything a commit outside the handler loop left behind.
         drop(take_committed_effects());
+        // Full effects (account clones) only for a task that will be compared;
+        // set for every task, so no previous setting carries over.
+        set_committed_effects_wanted(false);
         if !blocked {
             return None;
         }
         let speculative = self.shared.take_for_execution(task_key(task))?;
+        set_committed_effects_wanted(true);
         let valid = self
             .shared
             .versions
