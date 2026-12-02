@@ -12,6 +12,7 @@ use {
     solana_clock::{BankId, Slot},
     solana_cost_model::{cost_model::CostModel, transaction_cost::TransactionCost},
     solana_measure::measure::Measure,
+    solana_pubkey::Pubkey,
     solana_runtime_transaction::transaction_with_meta::{TransactionWithMeta, writable_accounts},
     solana_signature::Signature,
     solana_svm::{
@@ -24,10 +25,48 @@ use {
     solana_transaction::sanitized::SanitizedTransaction,
     solana_transaction_error::{TransactionError, TransactionResult},
     solana_transaction_status::token_balances::TransactionTokenBalancesSet,
-    std::{borrow::Cow, sync::Arc},
+    std::{borrow::Cow, cell::RefCell, sync::Arc},
 };
 
 type WorkSequence = u64;
+
+thread_local! {
+    /// Addresses stored by the most recent `Bank::commit_transactions` call on
+    /// this thread, or `None` while capture is disabled (the default). Only the
+    /// unified scheduler's handler threads enable it; they execute one
+    /// transaction per batch, so the list is that transaction's store set.
+    static COMMITTED_ACCOUNTS: RefCell<Option<Vec<Pubkey>>> = const { RefCell::new(None) };
+}
+
+/// Starts capturing, on the current thread, the addresses each commit stores
+/// (see `take_committed_accounts`). Metrics only: used by the unified
+/// scheduler's conflict analyzer to tell which accounts a transaction actually
+/// modified.
+pub fn enable_committed_accounts_capture() {
+    COMMITTED_ACCOUNTS.with_borrow_mut(|captured| {
+        captured.get_or_insert_with(Vec::new);
+    });
+}
+
+/// Takes the addresses stored by the most recent commit on this thread,
+/// leaving the capture empty. Empty if capture is disabled, if nothing was
+/// committed since the last take, or if the commit stored nothing.
+pub fn take_committed_accounts() -> Vec<Pubkey> {
+    COMMITTED_ACCOUNTS.with_borrow_mut(|captured| {
+        captured.as_mut().map(std::mem::take).unwrap_or_default()
+    })
+}
+
+/// Called by `Bank::commit_transactions` with the addresses it stores. Replaces
+/// the previous capture; a no-op unless capture is enabled on this thread.
+pub(crate) fn record_committed_accounts<'a>(addresses: impl IntoIterator<Item = &'a Pubkey>) {
+    COMMITTED_ACCOUNTS.with_borrow_mut(|captured| {
+        if let Some(captured) = captured {
+            captured.clear();
+            captured.extend(addresses.into_iter().copied());
+        }
+    });
+}
 
 #[derive(Debug)]
 pub struct TransactionStatusBatch {
@@ -509,6 +548,88 @@ mod tests {
             assert_eq!(bank.transaction_count(), 0);
             assert_matches!(receiver.try_recv(), Err(_));
         }
+    }
+
+    #[test]
+    fn test_committed_accounts_capture_disabled_is_noop() {
+        let address = Pubkey::new_unique();
+        record_committed_accounts([&address]);
+        assert!(take_committed_accounts().is_empty());
+    }
+
+    #[test]
+    fn test_committed_accounts_capture_take_and_replace() {
+        enable_committed_accounts_capture();
+        let (a, b, c) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        record_committed_accounts([&a, &b]);
+        // A later commit replaces, not appends.
+        record_committed_accounts([&c]);
+        assert_eq!(take_committed_accounts(), vec![c]);
+        assert!(take_committed_accounts().is_empty());
+        record_committed_accounts([&a, &b]);
+        assert_eq!(take_committed_accounts(), vec![a, b]);
+    }
+
+    #[test_matrix([true, false])]
+    fn test_committed_accounts_capture_execute_batch(succeed: bool) {
+        let dummy_leader_pubkey = solana_pubkey::new_rand();
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config_with_leader(500, &dummy_leader_pubkey, 100);
+        let bank = Bank::new_for_tests(&genesis_config);
+        let (bank, _bank_forks) = bank.wrap_with_bank_forks_for_tests();
+        let bank = Arc::new(bank);
+        let recipient = solana_pubkey::new_rand();
+        let lamports = if succeed { 1 } else { 100_000_000 };
+        let tx = RuntimeTransaction::from_transaction_for_tests(
+            solana_system_transaction::transfer(
+                &mint_keypair,
+                &recipient,
+                lamports,
+                genesis_config.hash(),
+            ),
+        );
+        let mut batch = TransactionBatch::new(
+            vec![Ok(()); 1],
+            &bank,
+            OwnedOrBorrowed::Borrowed(slice::from_ref(&tx)),
+        );
+        batch.set_needs_unlock(false);
+        let batch = TransactionBatchWithIndexes {
+            batch,
+            transaction_indexes: vec![],
+        };
+
+        enable_committed_accounts_capture();
+        let result = execute_batch(
+            &batch,
+            &bank,
+            None,
+            None,
+            ReplayVoteSendType::VerifiedExecuted,
+            &mut ExecuteTimings::default(),
+            None,
+            None,
+        );
+        assert_eq!(result, Ok(()));
+
+        let mut captured = take_committed_accounts();
+        captured.sort();
+        let mut expected = if succeed {
+            // Payer (fee and transfer) and recipient.
+            vec![mint_keypair.pubkey(), recipient]
+        } else {
+            // Failed execution: only the fee payer's rollback account.
+            vec![mint_keypair.pubkey()]
+        };
+        expected.sort();
+        assert_eq!(captured, expected);
     }
 
     #[test]

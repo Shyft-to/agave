@@ -36,7 +36,8 @@ use {
         },
         prioritization_fee_cache::PrioritizationFeeCache,
         transaction_execution::{
-            TransactionBatchWithIndexes, TransactionStatusSender, execute_batch,
+            TransactionBatchWithIndexes, TransactionStatusSender,
+            enable_committed_accounts_capture, execute_batch, take_committed_accounts,
         },
         vote_sender_types::{ReplayVoteSendType, ReplayVoteSender},
     },
@@ -61,8 +62,12 @@ use {
     },
 };
 
+mod conflict_analyzer;
 mod sleepless_testing;
-use crate::sleepless_testing::BuilderTracked;
+use crate::{
+    conflict_analyzer::{ConflictAnalyzer, FinishedTask, TaskKey},
+    sleepless_testing::BuilderTracked,
+};
 
 #[cfg(test)]
 #[global_allocator]
@@ -129,6 +134,9 @@ pub struct SchedulerPool<S: SpawnableScheduler<TH>, TH: TaskHandler> {
     max_usage_queue_count: usize,
     scheduler_pool_sender: Sender<Weak<Self>>,
     cleaner_thread: JoinHandle<()>,
+    // Metrics only: classifies replayed transactions' conflict waits
+    // (`agave_replay_conflict_wait_duration_us`) on its own thread.
+    conflict_analyzer: ConflictAnalyzer,
     _phantom: PhantomData<TH>,
 }
 
@@ -454,6 +462,7 @@ where
             max_usage_queue_count,
             scheduler_pool_sender: scheduler_pool_sender.clone(),
             cleaner_thread,
+            conflict_analyzer: ConflictAnalyzer::spawn(),
             _phantom: PhantomData,
         });
 
@@ -1633,7 +1642,10 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
             }
         };
 
+        let scheduler_id = self.scheduler_id;
+        let conflict_analyzer = self.pool.conflict_analyzer.clone();
         let handler_main_loop = |thread_index: usize, assigned_arena: Option<Arena>| {
+            let conflict_analyzer = conflict_analyzer.clone();
             let handler_context = handler_context.clone();
             let mut runnable_task_receiver = runnable_task_receiver.clone();
             let finished_blocked_task_sender = finished_blocked_task_sender.clone();
@@ -1679,6 +1691,11 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                 // thread then dies before handling any task, and the scheduler thread panics once
                 // all handler receivers are gone.
                 LazyLock::force(&REPLAY_TASK_DURATION_CHILDREN);
+                // Metrics only: lets the conflict analyzer see which accounts each task's commit
+                // stored (see `take_committed_accounts` below).
+                if conflict_analyzer.is_enabled() {
+                    enable_committed_accounts_capture();
+                }
 
                 loop {
                     let (task, sender, queue) = select_biased! {
@@ -1719,6 +1736,8 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                         }
                     }
                     let mut task = ExecutedTask::new_boxed(task);
+                    // Discard anything a commit outside this loop may have left behind.
+                    drop(take_committed_accounts());
                     let handle_start = Instant::now();
                     Self::execute_task_with_handler(
                         runnable_task_receiver.context(),
@@ -1730,14 +1749,31 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                         handle_start.elapsed(),
                         &task.result_with_timings.1,
                     );
+                    // Only the key is needed before the task moves; the rest is built after the
+                    // send, off the conflict-chain critical path.
+                    let task_key = conflict_analyzer
+                        .is_enabled()
+                        .then(|| TaskKey::of(&task.task));
                     if sender.send(Ok(task)).is_err() {
                         warn!("handler_thread: scheduler thread aborted...");
                         break;
                     }
-                    // Still inside the `defer!` scope above: keep this infallible (it only does
-                    // atomic histogram updates), or a panic here would report HandlerPanicked for
-                    // a task already sent back as Ok.
+                    // Still inside the `defer!` scope above: keep these infallible (atomic
+                    // histogram updates and a non-blocking try_send), or a panic here would
+                    // report HandlerPanicked for a task already sent back as Ok.
                     timing_sample.observe();
+                    if let Some(key) = task_key {
+                        conflict_analyzer.record_finish(FinishedTask {
+                            session: (
+                                scheduler_id,
+                                runnable_task_receiver.context().bank().bank_id(),
+                            ),
+                            key,
+                            blocked: queue == ReplayTaskQueue::Blocked,
+                            started_at: handle_start,
+                            stored: take_committed_accounts(),
+                        });
+                    }
                 }
             }
         };
@@ -2013,7 +2049,13 @@ impl<TH: TaskHandler> InstalledScheduler for PooledScheduler<TH> {
         let task = SchedulingStateMachine::create_task(transaction, task_id, &mut |pubkey| {
             self.inner.usage_queue_loader.load(pubkey)
         });
-        self.inner.thread_manager.send_task(task)
+        // Metrics only, before the scheduler thread can see the task: non-blocking, infallible.
+        let thread_manager = &self.inner.thread_manager;
+        thread_manager.pool.conflict_analyzer.record_arrival(
+            (thread_manager.scheduler_id, self.context.bank().bank_id()),
+            &task,
+        );
+        thread_manager.send_task(task)
     }
 
     fn recover_error_after_abort(&mut self) -> TransactionError {
@@ -3969,5 +4011,91 @@ mod tests {
             (blocked_expected..blocked_expected + 100_000_000.0).contains(&blocked_delta),
             "blocked load sum delta {blocked_delta}"
         );
+    }
+
+    #[test]
+    fn test_conflict_analyzer_classifies_true_dependency() {
+        use crate::conflict_analyzer::ConflictKind;
+
+        agave_logger::setup();
+
+        let _progress = sleepless_testing::setup(&[
+            &CheckPoint::BufferedOrDroppedTask(1),
+            &TestCheckPoint::AfterBufferedTask,
+        ]);
+
+        // Runs the real handler (so commits happen and stored accounts are captured), but holds
+        // task 0 until task 1 is buffered behind it, so task 1 is dispatched as blocked.
+        #[derive(Debug)]
+        struct StallingHandler;
+        impl TaskHandler for StallingHandler {
+            fn handle(
+                result: &mut Result<()>,
+                timings: &mut ExecuteTimings,
+                scheduling_context: &SchedulingContext,
+                task: &Task,
+                handler_context: &HandlerContext,
+            ) {
+                if task.task_id() == 0 {
+                    sleepless_testing::at(TestCheckPoint::AfterBufferedTask);
+                }
+                DefaultTaskHandler::handle(
+                    result,
+                    timings,
+                    scheduling_context,
+                    task,
+                    handler_context,
+                );
+            }
+        }
+
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config_for_block_production(10_000);
+        // Both write-lock the mint, and task 0 really modifies it (fee and transfer).
+        let [tx0, tx1] = [0, 1].map(|_| {
+            ReplayTransaction::from(system_transaction::transfer(
+                &mint_keypair,
+                &solana_pubkey::new_rand(),
+                2,
+                genesis_config.hash(),
+            ))
+        });
+        let bank = Bank::new_for_tests(&genesis_config);
+        let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
+        // A fresh pool: its own analyzer, and threads spawned here inherit the sleepless
+        // progress. One handler thread, so task 0's finish is always recorded before task 1
+        // starts (deterministic event order).
+        let pool = SchedulerPool::<PooledScheduler<StallingHandler>, _>::new_for_verification(
+            Some(1),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(pool.conflict_analyzer.is_enabled());
+        let scheduler = pool.do_take_scheduler(SchedulingContext::new(bank.clone()));
+        scheduler.schedule_execution(tx0, 0).unwrap();
+        scheduler.schedule_execution(tx1, 1).unwrap();
+
+        let ((result, _timings), scheduler_inner) = scheduler.into_inner();
+        assert_matches!(result, Ok(()));
+        // Joins the handler threads, so both finish events have been sent.
+        drop::<PooledSchedulerInner<_, _>>(scheduler_inner);
+        assert_eq!(bank.transaction_count(), 2);
+
+        let analyzer = &pool.conflict_analyzer;
+        analyzer.flush();
+        assert_eq!(analyzer.count(ConflictKind::Idle), 1);
+        assert_eq!(analyzer.count(ConflictKind::BlockedTrue), 1);
+        for kind in [
+            ConflictKind::BlockedFalseUnmodified,
+            ConflictKind::BlockedFalseReaders,
+            ConflictKind::BlockedUnattributed,
+        ] {
+            assert_eq!(analyzer.count(kind), 0, "{kind:?}");
+        }
     }
 }

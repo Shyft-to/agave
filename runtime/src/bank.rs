@@ -4608,6 +4608,10 @@ impl Bank {
                 &maybe_transaction_refs,
                 &processing_results,
             );
+            // Metrics only: a no-op unless this thread enabled the capture.
+            crate::transaction_execution::record_committed_accounts(
+                accounts_to_store.iter().map(|(address, _)| *address),
+            );
 
             let to_store = (self.slot(), accounts_to_store.as_slice());
             self.update_bank_hash_stats(&to_store);

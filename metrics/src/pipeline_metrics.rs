@@ -317,6 +317,97 @@ pub static REPLAY_TASK_DURATION_CHILDREN: LazyLock<
     })
 });
 
+/// Per replayed transaction: time from the replay thread handing it to the
+/// unified scheduler (`schedule_execution`) to a handler thread starting it,
+/// labeled by `kind`, which says whether that wait was caused by a real data
+/// dependency. Computed off the hot path by the pool's conflict analyzer
+/// thread (`unified-scheduler-pool/src/conflict_analyzer.rs`), which rebuilds
+/// each transaction's lock conflicts from arrival and finish events.
+///
+/// `kind`:
+/// - `idle`: dispatched on the aux channel (all its accounts were lockable on
+///   arrival). Its wait is pure scheduling: channel hand-off plus waiting for
+///   a free handler thread. Use it as the baseline.
+/// - `blocked_true`: dispatched after a conflict, and at least one earlier
+///   transaction that was in flight when it arrived and write-locked an
+///   account it uses stored that account at commit. A real dependency.
+/// - `blocked_false_unmodified`: it waited for earlier in-flight write-lockers
+///   of its accounts, but none of them stored the shared account (write-locked
+///   but left untouched). Relative to those transactions, executing it earlier
+///   against the then-current state would have given the same result; its
+///   commit must still stay in block order.
+/// - `blocked_false_readers`: it only waited for earlier read-lockers of an
+///   account it writes (write-after-read). No data dependency, but executing
+///   it earlier is only safe if its commit is still deferred until those
+///   readers finish.
+/// - `blocked_unattributed`: the scheduler dispatched it as blocked, but the
+///   analyzer either saw no in-flight conflicting predecessor or had not yet
+///   seen an earlier writer's finish (event-ordering races, see below), or lost
+///   the predecessor's state to a `reset`.
+///
+/// `blocked_false_*` sum / all `blocked_*` sum is the share of conflict wait
+/// that optimistic execution (with commits kept in block order) could remove,
+/// compared against the `idle` mean.
+///
+/// Definitions and caveats:
+/// - "stored" is the commit's store set (`collect_accounts_to_store`): for a
+///   successful transaction the writable accounts the VM touched, for a
+///   failed one its rollback accounts (fee payer, nonce). Touched but
+///   unchanged counts as stored, and a write-write conflict counts as a
+///   dependency even if the later transaction never reads the account; both
+///   push the false share down.
+/// - The wait includes the scheduler hand-off and any time waiting for a free
+///   handler thread (the runnable channels are unbounded), not only the lock
+///   wait; under handler saturation both `idle` and `blocked_*` grow.
+/// - Arrival and finish events come from different threads, so in a window of
+///   a few microseconds a predecessor can be counted as in flight after the
+///   scheduler already released it, or the reverse. When an earlier writer's
+///   finish is not seen yet, the transaction is counted `blocked_unattributed`;
+///   later writers never affect an earlier transaction's kind. The scheduler
+///   thread handles new tasks before finished idle tasks, so the second
+///   transaction of a chain whose head was dispatched idle can be blocked on a
+///   head the analyzer already saw finish: also `blocked_unattributed`. So the
+///   false share lies between `blocked_false_*` / `blocked_*` and
+///   (`blocked_false_*` + `blocked_unattributed`) / `blocked_*`. Compare
+///   `_count` per blocked/idle with
+///   `agave_replay_task_duration_us{part="handle"}`.
+pub static REPLAY_CONFLICT_WAIT_DURATION_US: LazyLock<HistogramVec> = LazyLock::new(|| {
+    register_histogram_vec(
+        "agave_replay_conflict_wait_duration_us",
+        "Replayed transaction wait from scheduling to execution start, by conflict kind, in \
+         microseconds",
+        &["kind"],
+    )
+});
+
+/// Health of the conflict analyzer behind
+/// `agave_replay_conflict_wait_duration_us`, labeled by `event`:
+/// - `dropped`: an event was dropped because the analyzer's bounded channel
+///   was full; the analyzer then resets its state (see `reset`).
+/// - `reset`: the analyzer cleared all in-flight state after dropped events.
+/// - `unknown_finish`: a finish without a seen arrival (e.g. after a reset).
+/// - `duplicate_arrival`: an arrival for a task already in flight (ignored).
+/// - `evicted_pending`: unresolved transactions discarded when an old bank's
+///   state was evicted (abandoned, dead or aborted banks, or arrivals whose
+///   send to the scheduler failed).
+///
+/// Non-zero `dropped`/`reset` means the wait histogram undercounts and
+/// misclassifies (transactions whose predecessors were forgotten land in
+/// `blocked_unattributed`).
+pub static REPLAY_CONFLICT_ANALYZER_EVENTS_TOTAL: LazyLock<prometheus::IntCounterVec> =
+    LazyLock::new(|| {
+        crate::prometheus_metrics::register_int_counter_vec(
+            "agave_replay_conflict_analyzer_events_total",
+            "Replay conflict analyzer health events",
+            &["event"],
+        )
+    });
+
+/// `REPLAY_CONFLICT_ANALYZER_EVENTS_TOTAL{event="dropped"}`, resolved once so
+/// hot threads can count drops without label hashing or registry locks.
+pub static REPLAY_CONFLICT_ANALYZER_DROPPED: LazyLock<IntCounter> =
+    LazyLock::new(|| REPLAY_CONFLICT_ANALYZER_EVENTS_TOTAL.with_label_values(&["dropped"]));
+
 /// Time spent inside a Geyser plugin notify callback, labeled by
 /// `notifier`: `account_update`, `slot_status`, `deshred_transaction`,
 /// `transaction`.
@@ -778,6 +869,9 @@ mod tests {
         EXECUTE_VM_CALLS_TOTAL.get();
         EXECUTE_DETAIL_DURATION_US.with_label_values(&["vm_stack_reset"]);
         EXECUTE_DETAIL_DURATION_US.with_label_values(&["vm_heap_reset"]);
+        REPLAY_CONFLICT_WAIT_DURATION_US.with_label_values(&["blocked_true"]);
+        REPLAY_CONFLICT_ANALYZER_EVENTS_TOTAL.with_label_values(&["reset"]);
+        REPLAY_CONFLICT_ANALYZER_DROPPED.get();
 
         // Resolves all queue x part children of the replay task histogram.
         for (queue, children) in REPLAY_TASK_QUEUES
