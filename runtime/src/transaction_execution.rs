@@ -34,7 +34,11 @@ use {
     solana_transaction::sanitized::SanitizedTransaction,
     solana_transaction_error::{TransactionError, TransactionResult},
     solana_transaction_status::token_balances::TransactionTokenBalancesSet,
-    std::{borrow::Cow, cell::RefCell, sync::Arc},
+    std::{
+        borrow::Cow,
+        cell::{Cell, RefCell},
+        sync::Arc,
+    },
 };
 
 type WorkSequence = u64;
@@ -229,7 +233,8 @@ pub fn is_speculation_candidate(
 /// `enable_committed_effects_capture`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommittedTransactionEffects {
-    /// `None` if the transaction was not processed.
+    /// `None` if the transaction was not processed, or if full effects were
+    /// not wanted on this thread (see `set_committed_effects_wanted`).
     pub effects: Option<TransactionEffects>,
     /// See `version_bump_set`.
     pub version_bumps: Vec<Pubkey>,
@@ -240,6 +245,17 @@ thread_local! {
     /// call on this thread, or `None` while capture is disabled (the default).
     static COMMITTED_EFFECTS: RefCell<Option<Vec<CommittedTransactionEffects>>> =
         const { RefCell::new(None) };
+    /// Whether captured commits on this thread include full `effects` (account
+    /// clones), or only `version_bumps`. Default: true.
+    static COMMITTED_EFFECTS_WANTED: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Sets whether the next commits on this thread capture full `effects` (true,
+/// the default) or only `version_bumps` (false; `effects` is then `None`).
+/// Building full effects clones every stored account, so callers that only
+/// sometimes compare effects turn it off for the other commits.
+pub fn set_committed_effects_wanted(wanted: bool) {
+    COMMITTED_EFFECTS_WANTED.set(wanted);
 }
 
 /// Starts capturing, on the current thread, the effects of each commit (see
@@ -260,19 +276,24 @@ pub fn take_committed_effects() -> Vec<CommittedTransactionEffects> {
 }
 
 /// Called by `Bank::commit_transactions`. Replaces the previous capture; a
-/// no-op unless capture is enabled on this thread.
+/// no-op unless capture is enabled on this thread. Full `effects` are only
+/// built if wanted (see `set_committed_effects_wanted`); `version_bumps`
+/// always are.
 pub(crate) fn record_committed_effects(
     txs: &[impl SVMMessage],
     processing_results: &[TransactionProcessingResult],
 ) {
     COMMITTED_EFFECTS.with_borrow_mut(|captured| {
         if let Some(captured) = captured {
+            let wanted = COMMITTED_EFFECTS_WANTED.get();
             captured.clear();
             captured.extend(
                 txs.iter()
                     .zip(processing_results)
                     .map(|(tx, processing_result)| CommittedTransactionEffects {
-                        effects: transaction_effects(tx, processing_result),
+                        effects: wanted
+                            .then(|| transaction_effects(tx, processing_result))
+                            .flatten(),
                         version_bumps: version_bump_set(tx, processing_result),
                     }),
             );
@@ -992,6 +1013,50 @@ mod tests {
         let output = speculate(&bank, &tx);
         record_committed_effects(slice::from_ref(&tx), &output.processing_results);
         assert!(take_committed_effects().is_empty());
+    }
+
+    #[test]
+    fn test_committed_effects_not_wanted() {
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10 * LAMPORTS_PER_SOL);
+        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let transfer = |recipient: &Pubkey| {
+            RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
+                &mint_keypair,
+                recipient,
+                LAMPORTS_PER_SOL,
+                bank.last_blockhash(),
+            ))
+        };
+        let sorted = |mut keys: Vec<Pubkey>| {
+            keys.sort();
+            keys
+        };
+
+        // Not wanted: no effects, but the version bumps are still captured.
+        let recipient = Pubkey::new_unique();
+        set_committed_effects_wanted(false);
+        let committed = commit_and_capture(&bank, &transfer(&recipient));
+        assert_eq!(
+            committed,
+            vec![CommittedTransactionEffects {
+                effects: None,
+                version_bumps: sorted(vec![mint_keypair.pubkey(), recipient]),
+            }]
+        );
+
+        // Wanted again: full effects.
+        set_committed_effects_wanted(true);
+        let committed = commit_and_capture(&bank, &transfer(&Pubkey::new_unique()));
+        assert!(
+            committed[0]
+                .effects
+                .as_ref()
+                .is_some_and(|effects| effects.status.is_ok())
+        );
     }
 
     #[test]

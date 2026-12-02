@@ -88,6 +88,7 @@ enum CheckPoint<'a> {
     TaskAccumulated(OrderedTaskId, &'a Result<()>),
     SpeculationStarted(OrderedTaskId),
     Speculated(OrderedTaskId),
+    SpeculationDrained(OrderedTaskId),
     SessionEnding,
     SessionFinished(Slot),
     SchedulerThreadAborted,
@@ -4226,9 +4227,8 @@ mod tests {
     fn test_shadow_replay_off_by_default() {
         let pool = DefaultSchedulerPool::new_for_verification(Some(2), None, None, None, None);
         assert!(pool.shadow_replay.get().is_none());
-        let scheduler = pool.do_take_scheduler(SchedulingContext::new(Arc::new(
-            Bank::default_for_tests(),
-        )));
+        let scheduler =
+            pool.do_take_scheduler(SchedulingContext::new(Arc::new(Bank::default_for_tests())));
         let thread_manager = &scheduler.inner.thread_manager;
         assert!(thread_manager.speculation.is_none());
         // No speculation thread: only the handler threads.
@@ -4237,9 +4237,8 @@ mod tests {
         assert_matches!(result, Ok(()));
 
         let pool = new_shadow_replay_pool::<DefaultTaskHandler>(2);
-        let scheduler = pool.do_take_scheduler(SchedulingContext::new(Arc::new(
-            Bank::default_for_tests(),
-        )));
+        let scheduler =
+            pool.do_take_scheduler(SchedulingContext::new(Arc::new(Bank::default_for_tests())));
         assert!(scheduler.inner.thread_manager.speculation.is_some());
         assert_eq!(scheduler.inner.thread_manager.handler_threads.len(), 3);
         let ((result, _timings), _scheduler_inner) = scheduler.into_inner();
@@ -4416,13 +4415,18 @@ mod tests {
     fn test_shadow_replay_block_waits_for_early_execution() {
         agave_logger::setup();
 
-        // The early execution of task 1 is held at its start until the test releases it,
-        // after both tasks have been committed.
+        // Tasks 1 and 2 are buffered behind task 0 and handed to the speculation thread. It takes
+        // request 1 before any task runs and is held at its end (before acknowledging it) until
+        // the test releases it, so at block end request 1 is in flight and request 2 is still
+        // queued: the scheduler drains request 2, then waits for request 1.
         let _progress = sleepless_testing::setup(&[
             &CheckPoint::BufferedOrDroppedTask(1),
-            &TestCheckPoint::AfterBufferedTask,
-            &TestCheckPoint::ReleaseSpeculation,
+            &CheckPoint::BufferedOrDroppedTask(2),
             &CheckPoint::SpeculationStarted(1),
+            &TestCheckPoint::AfterBufferedTask,
+            &CheckPoint::SpeculationDrained(2),
+            &TestCheckPoint::ReleaseSpeculation,
+            &CheckPoint::Speculated(1),
         ]);
 
         #[derive(Debug)]
@@ -4458,7 +4462,7 @@ mod tests {
         let pool = new_shadow_replay_pool::<StallUntilBufferedHandler>(1);
         let scheduler = pool.do_take_scheduler(SchedulingContext::new(bank.clone()));
         let speculation = scheduler.inner.thread_manager.speculation.clone().unwrap();
-        for task_id in 0..2 {
+        for task_id in 0..3 {
             scheduler
                 .schedule_execution(
                     ReplayTransaction::from(system_transaction::transfer(
@@ -4478,13 +4482,14 @@ mod tests {
             result_sender.send(result).unwrap();
             scheduler_inner
         });
-        // Both tasks are committed, so only the early execution is outstanding...
+        // All tasks are committed, so only the early executions are outstanding...
         let deadline = Instant::now() + Duration::from_secs(30);
-        while bank.transaction_count() < 2 {
+        while bank.transaction_count() < 3 {
             assert!(Instant::now() < deadline, "tasks were not committed");
             sleep(Duration::from_millis(1));
         }
-        // ...and the block does not finish while it is.
+        // ...and the block does not finish while one is in flight (request 2 is drained first:
+        // the release below is ordered after `SpeculationDrained(2)`).
         assert_matches!(
             result_receiver.recv_timeout(Duration::from_millis(300)),
             Err(RecvTimeoutError::Timeout)
@@ -4492,9 +4497,18 @@ mod tests {
         sleepless_testing::at(TestCheckPoint::ReleaseSpeculation);
         assert_matches!(result_receiver.recv(), Ok(Ok(())));
         drop::<PooledSchedulerInner<_, _>>(ender.join().unwrap());
-        // Released after the block ended: skipped, never executed.
-        assert_eq!(speculation.count(speculation::Event::Cancelled), 1);
-        assert_eq!(speculation.count(speculation::Event::Speculated), 0);
+        // Both requests were offered; request 2 was drained (cancelled). Request 1 either ran
+        // early (speculated or too late) or, if its thread was preempted until the block end,
+        // was cancelled.
+        let count = |event| speculation.count(event);
+        assert_eq!(count(speculation::Event::Offered), 2);
+        assert!(count(speculation::Event::Cancelled) >= 1);
+        assert_eq!(
+            count(speculation::Event::Cancelled)
+                + count(speculation::Event::Speculated)
+                + count(speculation::Event::TooLate),
+            2
+        );
     }
 
     #[test]
