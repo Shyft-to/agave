@@ -40,7 +40,8 @@ use {
         prioritization_fee_cache::PrioritizationFeeCache,
         transaction_execution::{
             TransactionBatchWithIndexes, TransactionStatusSender,
-            enable_committed_accounts_capture, execute_batch, take_committed_accounts,
+            enable_committed_accounts_capture, execute_batch,
+            execute_batch_with_speculative_output, take_committed_accounts,
         },
         vote_sender_types::{ReplayVoteSendType, ReplayVoteSender},
     },
@@ -493,10 +494,19 @@ where
                 speculation::SHADOW_REPLAY_THREADS_ENV,
                 speculation::SHADOW_REPLAY_MAX_IDLE_SLEEP_ENV,
             );
+            let commit = speculation::commit_requested_by_env();
+            if commit {
+                warn!(
+                    "shadow replay COMMIT mode enabled ({}=1): early results proven to have the \
+                     real execution's inputs are committed instead of executing again",
+                    speculation::SHADOW_REPLAY_COMMIT_ENV
+                );
+            }
             let _ = scheduler_pool.shadow_replay.set(ShadowReplayConfig {
                 versions: Arc::new(AccountVersions::new(speculation::PRODUCTION_VERSION_BITS)),
                 threads,
                 max_idle_sleep,
+                commit,
             });
         }
         SHADOW_REPLAY_ENABLED.set(if scheduler_pool.shadow_replay.get().is_some() {
@@ -1235,6 +1245,46 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
         );
     }
 
+    /// Shadow replay commit mode: commits `output`, the task's early execution
+    /// output proven committable (see `speculation::commit_decision`), instead
+    /// of executing the task. Mirrors `DefaultTaskHandler::handle`, which is
+    /// therefore bypassed for this task (a custom `TaskHandler` too). Returns
+    /// false, having committed nothing, if the bank asks for a normal
+    /// execution instead.
+    fn commit_speculative_output(
+        scheduling_context: &SchedulingContext,
+        executed_task: &mut Box<ExecutedTask>,
+        handler_context: &HandlerContext,
+        output: solana_runtime::bank::LoadAndExecuteTransactionsOutput,
+    ) -> bool {
+        let bank = scheduling_context.bank();
+        let task_id = executed_task.task.task_id();
+        let batch = bank.prepare_unlocked_batch_from_single_tx(executed_task.task.transaction());
+        let batch_with_indexes = TransactionBatchWithIndexes {
+            batch,
+            transaction_indexes: vec![task_id.try_into().unwrap()],
+        };
+        let (result, timings) = &mut executed_task.result_with_timings;
+        let Some(committed) = execute_batch_with_speculative_output(
+            &batch_with_indexes,
+            bank,
+            handler_context.transaction_status_sender.as_ref(),
+            handler_context.replay_vote_sender.as_ref(),
+            ReplayVoteSendType::Executed {
+                replay_bank_id: bank.bank_id(),
+                replay_slot: bank.slot(),
+            },
+            timings,
+            handler_context.prioritization_fee_cache.as_deref(),
+            output,
+        ) else {
+            return false;
+        };
+        *result = committed;
+        sleepless_testing::at(CheckPoint::TaskHandled(task_id));
+        true
+    }
+
     fn max_running_task_count() -> Option<usize> {
         // Unlike block production, there is no agony for block verification with regards
         // to max_running_task_count. Its responsibility is to execute all transactions by
@@ -1331,10 +1381,16 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
         let (mut scheduler_speculation, handler_speculation, speculator) =
             match self.pool.shadow_replay.get() {
                 Some(config) => {
+                    // Commit mode: early executions must record what this pool's handlers do.
+                    let commit = config.commit.then(|| speculation::Recording {
+                        record: handler_context.transaction_status_sender.is_some(),
+                        log_messages_bytes_limit: handler_context.log_messages_bytes_limit,
+                    });
                     let (shared, scheduler, handler, speculator) = speculation::new_speculation(
                         config.versions.clone(),
                         context.bank(),
                         config.max_idle_sleep,
+                        commit,
                     );
                     self.speculation = Some(shared);
                     (
@@ -1837,19 +1893,37 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                     drop(take_committed_accounts());
                     // Shadow replay: take this task's early result, if any, and check its
                     // validity before this execution changes anything.
-                    let speculated = handler_speculation.as_ref().and_then(|speculation| {
-                        speculation.before_execution(&task.task, queue == ReplayTaskQueue::Blocked)
+                    let mut speculated = handler_speculation.as_ref().and_then(|speculation| {
+                        speculation.before_execution(
+                            &task.task,
+                            queue == ReplayTaskQueue::Blocked,
+                            runnable_task_receiver.context().bank(),
+                        )
                     });
                     let handle_start = Instant::now();
-                    Self::execute_task_with_handler(
-                        runnable_task_receiver.context(),
-                        &mut task,
-                        &handler_context,
-                    );
+                    // Commit mode: commit the early result if it was proven committable.
+                    let committed_early = speculated
+                        .as_mut()
+                        .and_then(|speculated| speculated.take_commit_output())
+                        .map(|output| {
+                            Self::commit_speculative_output(
+                                runnable_task_receiver.context(),
+                                &mut task,
+                                &handler_context,
+                                output,
+                            )
+                        });
+                    if committed_early != Some(true) {
+                        Self::execute_task_with_handler(
+                            runnable_task_receiver.context(),
+                            &mut task,
+                            &handler_context,
+                        );
+                    }
                     // Shadow replay: bump the versions of what the commit changed BEFORE the
                     // task is reported finished (which lets conflicting tasks run).
                     let compare_job = handler_speculation.as_ref().and_then(|speculation| {
-                        speculation.after_execution(&task.task, speculated)
+                        speculation.after_execution(&task.task, speculated, committed_early)
                     });
                     let timing_sample = ReplayTaskTimingSample::new(
                         queue,
@@ -4239,6 +4313,14 @@ mod tests {
         handler_count: usize,
         threads: usize,
     ) -> Arc<SchedulerPool<PooledScheduler<TH>, TH>> {
+        new_shadow_replay_pool_with_commit(handler_count, threads, false)
+    }
+
+    fn new_shadow_replay_pool_with_commit<TH: TaskHandler>(
+        handler_count: usize,
+        threads: usize,
+        commit: bool,
+    ) -> Arc<SchedulerPool<PooledScheduler<TH>, TH>> {
         let pool = SchedulerPool::<PooledScheduler<TH>, _>::new_for_verification(
             Some(handler_count),
             None,
@@ -4253,6 +4335,7 @@ mod tests {
                 versions: Arc::new(AccountVersions::new(20)),
                 threads,
                 max_idle_sleep: speculation::DEFAULT_MAX_IDLE_SLEEP,
+                commit,
             })
             .unwrap();
         pool
@@ -4325,13 +4408,23 @@ mod tests {
         tx0: ReplayTransaction,
         tx1: ReplayTransaction,
     ) -> Arc<Speculation> {
+        run_shadow_replay_pair_with(bank, tx0, tx1, false)
+    }
+
+    /// `run_shadow_replay_pair`, in commit mode if `commit`.
+    fn run_shadow_replay_pair_with(
+        bank: Arc<Bank>,
+        tx0: ReplayTransaction,
+        tx1: ReplayTransaction,
+        commit: bool,
+    ) -> Arc<Speculation> {
         let _progress = sleepless_testing::setup(&[
             &CheckPoint::BufferedOrDroppedTask(1),
             &CheckPoint::Speculated(1),
             &TestCheckPoint::AfterSpeculated,
         ]);
         // One handler thread: task 0 is executing (stalled) when task 1 arrives.
-        let pool = new_shadow_replay_pool::<StallUntilSpeculatedHandler>(1);
+        let pool = new_shadow_replay_pool_with_commit::<StallUntilSpeculatedHandler>(1, 1, commit);
         let scheduler = pool.do_take_scheduler(SchedulingContext::new(bank.clone()));
         let speculation = scheduler.inner.thread_manager.speculation.clone().unwrap();
         scheduler.schedule_execution(tx0, 0).unwrap();
@@ -4458,26 +4551,69 @@ mod tests {
         ReplayTransaction,
         ReplayTransaction,
     ) {
+        shared_lock_pair_on(&SharedLockPairKeys::new(), tx0_lamports, false)
+    }
+
+    /// The keys of a shared-lock pair, fixed so the pair can be replayed twice identically.
+    struct SharedLockPairKeys {
+        genesis: GenesisConfigInfo,
+        other_payer: Keypair,
+        shared: Pubkey,
+        recipients: [Pubkey; 2],
+    }
+
+    impl SharedLockPairKeys {
+        fn new() -> Self {
+            Self {
+                genesis: create_genesis_config(10_000_000_000),
+                other_payer: Keypair::new(),
+                shared: Pubkey::new_unique(),
+                recipients: [Pubkey::new_unique(), Pubkey::new_unique()],
+            }
+        }
+    }
+
+    /// `shared_lock_pair` on a fresh bank from `keys`; with `same_payer`, tx1 is also paid by
+    /// the mint (a true conflict).
+    fn shared_lock_pair_on(
+        keys: &SharedLockPairKeys,
+        tx0_lamports: u64,
+        same_payer: bool,
+    ) -> (
+        Arc<Bank>,
+        Arc<RwLock<BankForks>>,
+        ReplayTransaction,
+        ReplayTransaction,
+    ) {
         let GenesisConfigInfo {
             genesis_config,
             mint_keypair,
             ..
-        } = create_genesis_config(10_000_000_000);
-        let bank = Bank::new_for_tests(&genesis_config);
+        } = &keys.genesis;
+        let bank = Bank::new_for_tests(genesis_config);
         let (bank, bank_forks) = setup_dummy_fork_graph(bank);
-        let other_payer = Keypair::new();
+        let other_payer = &keys.other_payer;
         let other_payer_address =
-            system_transaction::transfer(&other_payer, &Pubkey::new_unique(), 1, Hash::default())
+            system_transaction::transfer(other_payer, &Pubkey::new_unique(), 1, Hash::default())
                 .message
                 .account_keys[0];
-        bank.transfer(1_000_000_000, &mint_keypair, &other_payer_address)
+        bank.transfer(1_000_000_000, mint_keypair, &other_payer_address)
             .unwrap();
-        let shared = Pubkey::new_unique();
-        let [tx0, tx1] = [(&mint_keypair, tx0_lamports), (&other_payer, 100_000_000)].map(
-            |(payer, lamports)| {
+        let shared = keys.shared;
+        let tx1_payer = if same_payer {
+            mint_keypair
+        } else {
+            other_payer
+        };
+        let [tx0, tx1] = [
+            (mint_keypair, keys.recipients[0], tx0_lamports),
+            (tx1_payer, keys.recipients[1], 100_000_000),
+        ]
+        .map(|(payer, recipient, lamports)| {
+            {
                 let mut tx = system_transaction::transfer(
                     payer,
-                    &Pubkey::new_unique(),
+                    &recipient,
                     lamports,
                     genesis_config.hash(),
                 );
@@ -4489,9 +4625,96 @@ mod tests {
                         instruction.program_id_index.checked_add(1).unwrap();
                 }
                 ReplayTransaction::from(tx)
-            },
-        );
+            }
+        });
         (bank, bank_forks, tx0, tx1)
+    }
+
+    /// Replays a shared-lock pair from the same keys twice: with shadow replay off, then in
+    /// commit mode. Asserts both frozen banks have the same hash. Returns the commit-mode
+    /// speculation counts.
+    fn commit_mode_matches_normal_replay(
+        keys: &SharedLockPairKeys,
+        tx0_lamports: u64,
+        same_payer: bool,
+    ) -> Arc<Speculation> {
+        let (bank, _bank_forks, tx0, tx1) = shared_lock_pair_on(keys, tx0_lamports, same_payer);
+        let pool = DefaultSchedulerPool::new_for_verification(Some(1), None, None, None, None);
+        let scheduler = pool.do_take_scheduler(SchedulingContext::new(bank.clone()));
+        scheduler.schedule_execution(tx0, 0).unwrap();
+        scheduler.schedule_execution(tx1, 1).unwrap();
+        let ((result, _timings), scheduler_inner) = scheduler.into_inner();
+        assert_matches!(result, Ok(()));
+        drop::<PooledSchedulerInner<_, _>>(scheduler_inner);
+        bank.freeze();
+        let expected = bank.hash();
+
+        let (bank, _bank_forks, tx0, tx1) = shared_lock_pair_on(keys, tx0_lamports, same_payer);
+        let speculation = run_shadow_replay_pair_with(bank.clone(), tx0, tx1, true);
+        bank.freeze();
+        assert_eq!(bank.hash(), expected);
+        speculation
+    }
+
+    #[test]
+    fn test_shadow_replay_commit_by_version() {
+        agave_logger::setup();
+
+        // A false conflict: tx1's early result is valid by version and committed.
+        let keys = SharedLockPairKeys::new();
+        let speculation = commit_mode_matches_normal_replay(&keys, 100_000_000, false);
+        let count = |event| speculation.count(event);
+        assert_eq!(count(speculation::Event::CommittedByVersion), 1);
+        for event in [
+            speculation::Event::CommittedByValue,
+            speculation::Event::CommitFallback,
+            speculation::Event::ValidMatch,
+            speculation::Event::StaleMatch,
+            speculation::Event::StaleMismatch,
+        ] {
+            assert_eq!(count(event), 0, "{event:?}");
+        }
+        // The committed task still bumped the versions of what it wrote.
+        assert!(speculation.version_of(&keys.recipients[1]) > 0);
+    }
+
+    #[test]
+    fn test_shadow_replay_commit_by_value() {
+        agave_logger::setup();
+
+        // tx0 fails, so it counts all its write locks (including `shared`) as changed: tx1 is
+        // stale by version, but its inputs are unchanged and it is committed by value.
+        let keys = SharedLockPairKeys::new();
+        let speculation = commit_mode_matches_normal_replay(&keys, 20_000_000_000, false);
+        let count = |event| speculation.count(event);
+        assert_eq!(count(speculation::Event::CommittedByValue), 1);
+        for event in [
+            speculation::Event::CommittedByVersion,
+            speculation::Event::CommitFallback,
+            speculation::Event::StaleMatch,
+            speculation::Event::StaleMismatch,
+        ] {
+            assert_eq!(count(event), 0, "{event:?}");
+        }
+        assert!(speculation.version_of(&keys.recipients[1]) > 0);
+    }
+
+    #[test]
+    fn test_shadow_replay_commit_true_conflict_executes() {
+        agave_logger::setup();
+
+        // Same payer: tx1's inputs changed, so it is executed normally (and compared).
+        let keys = SharedLockPairKeys::new();
+        let speculation = commit_mode_matches_normal_replay(&keys, 100_000_000, true);
+        let count = |event| speculation.count(event);
+        assert_eq!(count(speculation::Event::StaleMismatch), 1);
+        for event in [
+            speculation::Event::CommittedByVersion,
+            speculation::Event::CommittedByValue,
+            speculation::Event::CommitFallback,
+        ] {
+            assert_eq!(count(event), 0, "{event:?}");
+        }
     }
 
     #[test]

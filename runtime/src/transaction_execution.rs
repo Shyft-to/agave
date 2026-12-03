@@ -1,7 +1,7 @@
 use {
     crate::{
         account_saver::collect_accounts_to_store,
-        bank::{Bank, TransactionBalancesSet},
+        bank::{Bank, LoadAndExecuteTransactionsOutput, TransactionBalancesSet},
         bank_utils,
         dependency_tracker::DependencyTracker,
         prioritization_fee_cache::PrioritizationFeeCache,
@@ -20,6 +20,7 @@ use {
     solana_sdk_ids::{bpf_loader, bpf_loader_deprecated, bpf_loader_upgradeable, loader_v4},
     solana_signature::Signature,
     solana_svm::{
+        transaction_balances::BalanceCollector,
         transaction_commit_result::{
             TransactionCommitResult, TransactionCommitResultExtensions as _,
         },
@@ -29,7 +30,7 @@ use {
         },
         transaction_processor::ExecutionRecordingConfig,
     },
-    solana_svm_callback::AccountState,
+    solana_svm_callback::{AccountState, TransactionProcessingCallback as _},
     solana_svm_timings::{ExecuteTimingType, ExecuteTimings},
     solana_svm_transaction::svm_message::SVMMessage,
     solana_transaction::sanitized::SanitizedTransaction,
@@ -194,6 +195,13 @@ fn is_loader(owner: &Pubkey) -> bool {
 /// The accounts whose version must be bumped once `processing_result` for
 /// `tx` is committed: any speculative execution of a later transaction that
 /// read one of them before the bump is stale. Sorted and deduplicated.
+///
+/// Invariant relied on by shadow replay's commit mode: every change to a
+/// program's state in the program cache (deploy, upgrade, extend, close,
+/// migration) is committed by a transaction whose `programs_modified_by_tx`
+/// contains the program's address, so the program's version is bumped even
+/// when the program account itself is not stored. Loader changes must keep
+/// this true.
 ///
 /// Deliberately conservative:
 /// - not processed: nothing is committed, so nothing;
@@ -414,6 +422,111 @@ pub fn execute_batch<'a>(
             pre_commit_callback,
         )?;
 
+    finish_committed_batch(
+        batch,
+        bank,
+        transaction_indexes,
+        commit_results,
+        balance_collector,
+        transaction_status_sender,
+        replay_vote_sender,
+        replay_vote_send_type,
+        timings,
+        prioritization_fee_cache,
+    )
+}
+
+/// Like `execute_batch`, but commits `output`, the output of
+/// `Bank::speculatively_load_and_execute_transactions` for this batch, instead
+/// of executing it (see `Bank::commit_speculatively_executed_transactions`).
+///
+/// The caller must have proven that executing the batch now would produce
+/// exactly `output`, and must have produced it with replay's recording config
+/// (`ExecutionRecordingConfig::new_single_setting(transaction_status_sender.is_some())`)
+/// and log limit. Returns `None`, having committed nothing, if the bank asks
+/// for a normal execution instead: then call `execute_batch`.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_batch_with_speculative_output<'a>(
+    batch: &'a TransactionBatchWithIndexes<impl TransactionWithMeta>,
+    bank: &'a Arc<Bank>,
+    transaction_status_sender: Option<&'a TransactionStatusSender>,
+    replay_vote_sender: Option<&'a ReplayVoteSender>,
+    replay_vote_send_type: ReplayVoteSendType,
+    timings: &'a mut ExecuteTimings,
+    prioritization_fee_cache: Option<&'a PrioritizationFeeCache>,
+    output: LoadAndExecuteTransactionsOutput,
+) -> Option<TransactionResult<()>> {
+    let TransactionBatchWithIndexes {
+        batch,
+        transaction_indexes,
+    } = batch;
+    let transaction_indexes = Cow::from(transaction_indexes);
+    let pre_commit_callback = |processing_results: &_| -> TransactionResult<()> {
+        // Same as `execute_batch`.
+        get_first_error(batch, processing_results)
+    };
+    let committed = batch.bank().commit_speculatively_executed_transactions(
+        batch,
+        output,
+        timings,
+        pre_commit_callback,
+    )?;
+    Some(committed.and_then(|(commit_results, balance_collector)| {
+        finish_committed_batch(
+            batch,
+            bank,
+            transaction_indexes,
+            commit_results,
+            balance_collector,
+            transaction_status_sender,
+            replay_vote_sender,
+            replay_vote_send_type,
+            timings,
+            prioritization_fee_cache,
+        )
+    }))
+}
+
+/// Whether every account in `inputs` still has the captured state, as loaded
+/// by the same function SVM loads accounts with.
+pub fn loaded_inputs_unchanged(bank: &Bank, inputs: &LoadedInputs) -> bool {
+    inputs
+        .iter()
+        .all(|(address, captured)| bank.get_account_shared_data(address) == *captured)
+}
+
+/// The addresses in `inputs` whose program cache state may change without
+/// their own contents changing: executable accounts and accounts owned by a
+/// loader (e.g. an upgrade only rewrites program data, which is not an input).
+/// A speculative result may only be committed if these are unchanged by
+/// version (see `version_bump_set`), never merely by value.
+pub fn program_inputs(inputs: &LoadedInputs) -> Vec<Pubkey> {
+    inputs
+        .iter()
+        .filter(|(_, account)| {
+            account
+                .as_ref()
+                .is_some_and(|account| account.executable() || is_loader(account.owner()))
+        })
+        .map(|(address, _)| *address)
+        .collect()
+}
+
+/// The part of `execute_batch` after the commit, shared with
+/// `execute_batch_with_speculative_output`.
+#[allow(clippy::too_many_arguments)]
+fn finish_committed_batch(
+    batch: &TransactionBatch<impl TransactionWithMeta>,
+    bank: &Arc<Bank>,
+    transaction_indexes: Cow<'_, [usize]>,
+    commit_results: Vec<TransactionCommitResult>,
+    balance_collector: Option<BalanceCollector>,
+    transaction_status_sender: Option<&TransactionStatusSender>,
+    replay_vote_sender: Option<&ReplayVoteSender>,
+    replay_vote_send_type: ReplayVoteSendType,
+    timings: &mut ExecuteTimings,
+    prioritization_fee_cache: Option<&PrioritizationFeeCache>,
+) -> TransactionResult<()> {
     let mut check_block_costs_elapsed = Measure::start("check_block_costs");
 
     let tx_costs = get_transaction_costs(bank, &commit_results, batch.sanitized_transactions());
@@ -941,6 +1054,8 @@ mod tests {
     ) -> crate::bank::LoadAndExecuteTransactionsOutput {
         bank.speculatively_load_and_execute_transactions(
             &unlocked_batch(bank, tx),
+            ExecutionRecordingConfig::new_single_setting(false),
+            None,
             &mut ExecuteTimings::default(),
         )
         .unwrap()
@@ -1041,6 +1156,8 @@ mod tests {
         assert!(
             bank.speculatively_load_and_execute_transactions(
                 &unlocked_batch(&bank, &tx),
+                ExecutionRecordingConfig::new_single_setting(false),
+                None,
                 &mut ExecuteTimings::default(),
             )
             .is_none()
@@ -1167,8 +1284,228 @@ mod tests {
         // The real execution of the same transaction on the same state loads the same inputs.
         start_loaded_inputs_capture();
         commit_and_capture(&bank, &tx);
-        assert_eq!(take_loaded_inputs(), Some(speculative));
+        assert_eq!(take_loaded_inputs(), Some(speculative.clone()));
         assert_eq!(bank.transaction_count(), 1);
+        // The commit changed the mint's balance: no longer the captured inputs.
+        assert!(!loaded_inputs_unchanged(&bank, &speculative));
+    }
+
+    /// Replays `tx` on a fresh bank, by executing it or (`commit_speculative`) by
+    /// committing its speculative output, with a transaction status sender.
+    /// Returns the frozen bank's hash and everything sent for it but the enqueue time.
+    fn replay_with_status(
+        genesis_config: &solana_genesis_config::GenesisConfig,
+        tx: impl Fn(&Bank) -> Transaction,
+        commit_speculative: bool,
+    ) -> (solana_hash::Hash, u64, String) {
+        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(genesis_config);
+        let tx = RuntimeTransaction::from_transaction_for_tests(tx(&bank));
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        let status_sender = TransactionStatusSender {
+            sender,
+            dependency_tracker: None,
+        };
+        let batch = TransactionBatchWithIndexes {
+            batch: unlocked_batch(&bank, &tx),
+            transaction_indexes: vec![7],
+        };
+        let result = if commit_speculative {
+            let output = bank
+                .speculatively_load_and_execute_transactions(
+                    &unlocked_batch(&bank, &tx),
+                    ExecutionRecordingConfig::new_single_setting(true),
+                    None,
+                    &mut ExecuteTimings::default(),
+                )
+                .unwrap();
+            execute_batch_with_speculative_output(
+                &batch,
+                &bank,
+                Some(&status_sender),
+                None,
+                ReplayVoteSendType::VerifiedExecuted,
+                &mut ExecuteTimings::default(),
+                None,
+                output,
+            )
+            .unwrap()
+        } else {
+            execute_batch(
+                &batch,
+                &bank,
+                Some(&status_sender),
+                None,
+                ReplayVoteSendType::VerifiedExecuted,
+                &mut ExecuteTimings::default(),
+                None,
+                None,
+            )
+        };
+        assert_eq!(result, Ok(()));
+        let TransactionStatusMessage::Batch((status, _)) = receiver.try_recv().unwrap() else {
+            panic!("expected a status batch");
+        };
+        let status = format!(
+            "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+            status.slot,
+            status.transactions,
+            status.commit_results,
+            status.balances,
+            status.token_balances,
+            status.costs,
+            status.transaction_indexes,
+            status.bank_id,
+        );
+        bank.freeze();
+        (bank.hash(), bank.transaction_count(), status)
+    }
+
+    #[test_matrix([true, false])]
+    fn test_commit_speculative_output_matches_execution(succeed: bool) {
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10 * LAMPORTS_PER_SOL);
+        let recipient = Pubkey::new_unique();
+        let lamports = if succeed {
+            LAMPORTS_PER_SOL
+        } else {
+            100 * LAMPORTS_PER_SOL
+        };
+        let tx = |bank: &Bank| {
+            system_transaction::transfer(&mint_keypair, &recipient, lamports, bank.last_blockhash())
+        };
+        let executed = replay_with_status(&genesis_config, tx, false);
+        let committed = replay_with_status(&genesis_config, tx, true);
+        // Same bank hash, transaction count and status batch (logs, balances, costs, ...).
+        assert_eq!(committed, executed);
+        assert_eq!(executed.1, 1);
+    }
+
+    #[test]
+    fn test_commit_speculative_output_rechecks() {
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10 * LAMPORTS_PER_SOL);
+        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let tx = RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
+            &mint_keypair,
+            &Pubkey::new_unique(),
+            LAMPORTS_PER_SOL,
+            bank.last_blockhash(),
+        ));
+        let commit = |output| {
+            execute_batch_with_speculative_output(
+                &TransactionBatchWithIndexes {
+                    batch: unlocked_batch(&bank, &tx),
+                    transaction_indexes: vec![],
+                },
+                &bank,
+                None,
+                None,
+                ReplayVoteSendType::VerifiedExecuted,
+                &mut ExecuteTimings::default(),
+                None,
+                output,
+            )
+        };
+        let first = speculate(&bank, &tx);
+        let second = speculate(&bank, &tx);
+        assert_eq!(commit(first), Some(Ok(())));
+        assert_eq!(bank.transaction_count(), 1);
+        // A duplicate: the status cache check fails again at commit, so nothing is committed
+        // and the caller must execute normally (which reports AlreadyProcessed).
+        assert_eq!(commit(second), None);
+        assert_eq!(bank.transaction_count(), 1);
+    }
+
+    /// The hazard the program rule guards against: an upgrade changes what a program does
+    /// without changing the program account, so the invoking transaction's captured inputs
+    /// still match by value. Only the program's version (bumped by the upgrade) tells.
+    #[test_matrix([true, false])]
+    fn test_program_upgrade_keeps_inputs_but_bumps_program(programdata_size_floor: bool) {
+        let GenesisConfigInfo {
+            mut genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10 * LAMPORTS_PER_SOL);
+        for feature_id in [
+            agave_feature_set::disable_sbpf_v0_execution::id(),
+            agave_feature_set::reenable_sbpf_v0_execution::id(),
+            agave_feature_set::disable_sbpf_v0_v1_v2_deployment::id(),
+        ] {
+            genesis_config.accounts.remove(&feature_id);
+        }
+        if !programdata_size_floor {
+            genesis_config
+                .accounts
+                .remove(&agave_feature_set::loaderv3_programdata_size_floor::id());
+        }
+        let (root_bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let elf = include_bytes!("../../programs/bpf_loader/test_elfs/out/noop_aligned.so");
+        let authority = Keypair::new();
+        let program_id = crate::loader_utils::create_program_with_elf(
+            &root_bank,
+            &bpf_loader_upgradeable::id(),
+            &authority.pubkey(),
+            elf,
+        );
+        root_bank.fill_bank_with_ticks_for_tests();
+        let bank =
+            Bank::new_from_parent_with_bank_forks(&bank_forks, root_bank, SlotLeader::default(), 1);
+        assert_eq!(
+            bank.feature_set.snapshot().loaderv3_programdata_size_floor,
+            programdata_size_floor
+        );
+        // Its own fee payer, so the upgrade (paid by the mint) touches none of its accounts.
+        let invoker = Keypair::new();
+        bank.transfer(LAMPORTS_PER_SOL, &mint_keypair, &invoker.pubkey())
+            .unwrap();
+        let invoke = |data: u8| {
+            RuntimeTransaction::from_transaction_for_tests(Transaction::new_signed_with_payer(
+                &[Instruction::new_with_bytes(program_id, &[data], vec![])],
+                Some(&invoker.pubkey()),
+                &[&invoker],
+                bank.last_blockhash(),
+            ))
+        };
+        // Get the program into the program cache.
+        assert_eq!(commit_and_capture(&bank, &invoke(0)).len(), 1);
+
+        // Executed early, before the upgrade.
+        let tx = invoke(1);
+        start_loaded_inputs_capture();
+        let output = speculate(&bank, &tx);
+        let inputs = take_loaded_inputs().unwrap();
+        let speculative = transaction_effects(&tx, &output.processing_results[0]).unwrap();
+        assert_eq!(speculative.status, Ok(()));
+        assert!(program_inputs(&inputs).contains(&program_id));
+
+        let buffer = crate::loader_utils::create_buffer_with_elf(&bank, &authority.pubkey(), elf);
+        let upgrade =
+            RuntimeTransaction::from_transaction_for_tests(Transaction::new_signed_with_payer(
+                &[solana_loader_v3_interface::instruction::upgrade(
+                    &program_id,
+                    &buffer,
+                    &authority.pubkey(),
+                    &mint_keypair.pubkey(),
+                )],
+                Some(&mint_keypair.pubkey()),
+                &[&mint_keypair, &authority],
+                bank.last_blockhash(),
+            ));
+        let committed = commit_and_capture(&bank, &upgrade);
+        assert_eq!(committed[0].effects.as_ref().unwrap().status, Ok(()));
+        // The upgrade bumps the program's version...
+        assert!(committed[0].version_bumps.contains(&program_id));
+        // ...but by value, the invoking transaction's inputs look unchanged...
+        assert!(loaded_inputs_unchanged(&bank, &inputs));
+        // ...while a real execution now differs from the early one.
+        let executed = commit_and_capture(&bank, &tx);
+        assert_ne!(executed[0].effects.as_ref(), Some(&speculative));
     }
 
     #[test]
@@ -1345,7 +1682,12 @@ mod tests {
         batch.set_needs_unlock(false);
 
         let output = bank
-            .speculatively_load_and_execute_transactions(&batch, &mut ExecuteTimings::default())
+            .speculatively_load_and_execute_transactions(
+                &batch,
+                ExecutionRecordingConfig::new_single_setting(false),
+                None,
+                &mut ExecuteTimings::default(),
+            )
             .unwrap();
         let speculative: Vec<_> = txs
             .iter()

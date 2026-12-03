@@ -4249,16 +4249,19 @@ impl Bank {
     }
 
     /// Executes `batch` against this bank without committing it, as a
-    /// speculative (early) execution: the result is only for comparison and is
-    /// never committed.
+    /// speculative (early) execution. The output may later be committed with
+    /// `commit_speculatively_executed_transactions`, once the caller has proven
+    /// that a real execution would have had exactly the same inputs.
     ///
     /// Compared to the execution done by replay:
     /// - programs are never loaded (see
     ///   `solana_svm::transaction_processor::with_speculative_execution`); a
     ///   program missing from the program cache makes every result
     ///   `Err(TransactionError::ProgramCacheHitMaxLimit)`;
-    /// - logs, return data, CPI and balances are not recorded, transaction logs
-    ///   are not collected and `transaction_debug_keys` are not logged.
+    /// - logs, return data, CPI and balances are recorded per
+    ///   `recording_config` and `log_messages_bytes_limit` (pass replay's to be
+    ///   able to commit the output); transaction logs are not collected and
+    ///   `transaction_debug_keys` are not logged here.
     ///
     /// Nothing is stored and nothing is added to the status cache, the
     /// transaction counters or the global program cache.
@@ -4285,6 +4288,8 @@ impl Bank {
     pub fn speculatively_load_and_execute_transactions(
         &self,
         batch: &TransactionBatch<impl TransactionWithMeta>,
+        recording_config: ExecutionRecordingConfig,
+        log_messages_bytes_limit: Option<usize>,
         timings: &mut ExecuteTimings,
     ) -> Option<LoadAndExecuteTransactionsOutput> {
         debug_assert!(
@@ -4298,11 +4303,15 @@ impl Bank {
                 self.max_processing_age(),
                 timings,
                 &mut TransactionErrorMetrics::default(),
+                // Must stay identical to replay's config (see
+                // `do_load_execute_and_commit_transactions_with_pre_commit_callback`),
+                // except for what the caller passes, so a committed output equals
+                // a real execution.
                 TransactionProcessingConfig {
                     account_overrides: None,
-                    log_messages_bytes_limit: None,
+                    log_messages_bytes_limit,
                     limit_to_load_programs: false,
-                    recording_config: ExecutionRecordingConfig::new_single_setting(false),
+                    recording_config,
                     drop_on_failure: false,
                     all_or_nothing: false,
                     strict_nonce_size_check: false,
@@ -4314,6 +4323,70 @@ impl Bank {
         });
         drop(execution_guard);
         Some(output)
+    }
+
+    /// Commits the output of `speculatively_load_and_execute_transactions` for
+    /// `batch`, instead of executing it, the way
+    /// `load_execute_and_commit_transactions_with_pre_commit_callback` commits
+    /// a real execution: logs are collected, `pre_commit_callback` runs, then
+    /// `commit_transactions`.
+    ///
+    /// The CALLER must have proven that executing `batch` now would produce
+    /// exactly `output`: same bank, same recording config and log limit, and
+    /// the same inputs (every loaded account, the program cache state of every
+    /// invoked program). This function only redoes the checks that do not
+    /// depend on accounts: the age, status cache (duplicate) and nonce checks
+    /// are run again and must all pass.
+    ///
+    /// Returns `None`, without committing anything, if the bank no longer
+    /// admits execution or a check fails; the caller must then execute `batch`
+    /// normally (which reports the failure as replay does).
+    pub fn commit_speculatively_executed_transactions(
+        &self,
+        batch: &TransactionBatch<impl TransactionWithMeta>,
+        output: LoadAndExecuteTransactionsOutput,
+        timings: &mut ExecuteTimings,
+        pre_commit_callback: impl FnOnce(&[TransactionProcessingResult]) -> Result<()>,
+    ) -> Option<Result<(Vec<TransactionCommitResult>, Option<BalanceCollector>)>> {
+        let execution_guard = self.try_enter_transaction_execution()?;
+        let sanitized_txs = batch.sanitized_transactions();
+        if sanitized_txs.len() != output.processing_results.len() {
+            return None;
+        }
+        let check_results = self.check_transactions_before_execution(
+            sanitized_txs,
+            batch.lock_results(),
+            self.max_processing_age(),
+            &mut TransactionErrorMetrics::default(),
+        );
+        if !check_results.iter().all(|result| result.is_ok()) {
+            return None;
+        }
+        let LoadAndExecuteTransactionsOutput {
+            processing_results,
+            processed_counts,
+            balance_collector,
+        } = output;
+        let ((), collect_logs_us) =
+            measure_us!(self.collect_logs(sanitized_txs, &processing_results));
+        timings.saturating_add_in_place(ExecuteTimingType::CollectLogsUs, collect_logs_us);
+
+        if let Err(error) = pre_commit_callback(&processing_results) {
+            return Some(Err(error));
+        }
+
+        let commit_start = std::time::Instant::now();
+        let commit_results = execution_guard.commit_transactions(
+            sanitized_txs,
+            processing_results,
+            &processed_counts,
+            timings,
+        );
+        solana_metrics::pipeline_metrics::REPLAY_STAGE_DURATION_US
+            .with_label_values(&["commit"])
+            .observe(commit_start.elapsed().as_micros() as f64);
+        drop(execution_guard);
+        Some(Ok((commit_results, balance_collector)))
     }
 
     fn do_load_and_execute_transactions(

@@ -25,6 +25,14 @@
 //!   carries that session's bank, cannot outlive the session (above), and takes
 //!   the bank's execution gate (refused once the bank is being retired).
 //!
+//! Commit mode (`AGAVE_SHADOW_REPLAY_COMMIT=1`, off by default): early
+//! executions record what replay records, and a handler commits an early
+//! result instead of executing its transaction when [`commit_decision`] proves
+//! the real execution would have exactly the same inputs; the bank re-checks
+//! age, status cache and nonce at commit
+//! (`Bank::commit_speculatively_executed_transactions`). This changes what is
+//! committed, so any hole in that proof would change the bank hash.
+//!
 //! Versions: every commit bumps the versions of the accounts it may have changed
 //! (`version_bump_set`) BEFORE the handler reports the task finished, with
 //! `Release`; an early execution reads the versions of all accounts its
@@ -42,14 +50,16 @@ use {
     },
     solana_pubkey::Pubkey,
     solana_runtime::{
-        bank::Bank,
+        bank::{Bank, LoadAndExecuteTransactionsOutput},
         transaction_execution::{
             LoadedInputs, TransactionEffects, enable_committed_effects_capture,
-            is_speculation_candidate, set_committed_effects_wanted, start_loaded_inputs_capture,
-            take_committed_effects, take_loaded_inputs, transaction_effects,
+            is_speculation_candidate, loaded_inputs_unchanged, program_inputs,
+            set_committed_effects_wanted, start_loaded_inputs_capture, take_committed_effects,
+            take_loaded_inputs, transaction_effects,
         },
     },
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
+    solana_svm::transaction_processor::ExecutionRecordingConfig,
     solana_svm_timings::ExecuteTimings,
     solana_transaction_error::TransactionError,
     solana_unified_scheduler_logic::{OrderedTaskId, Task},
@@ -127,6 +137,34 @@ pub(crate) fn max_idle_sleep_from_env() -> Duration {
     )
 }
 
+/// Environment variable enabling commit mode (value `1`; only together with
+/// `AGAVE_SHADOW_REPLAY=1`): an early result proven to have the inputs the
+/// real execution would have is committed instead of executing again. See
+/// [`commit_decision`].
+pub(crate) const SHADOW_REPLAY_COMMIT_ENV: &str = "AGAVE_SHADOW_REPLAY_COMMIT";
+
+/// Whether `value` (of `AGAVE_SHADOW_REPLAY_COMMIT`) enables commit mode.
+pub(crate) fn commit_requested(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// [`commit_requested`] for the environment.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn commit_requested_by_env() -> bool {
+    commit_requested(std::env::var(SHADOW_REPLAY_COMMIT_ENV).ok().as_deref())
+}
+
+/// What replay records when executing (logs, CPI, return data, balances), which
+/// early executions must record too in commit mode so a committed result is
+/// identical to a real execution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Recording {
+    /// `ExecutionRecordingConfig::new_single_setting(record)`: whether a
+    /// transaction status sender is present.
+    pub(crate) record: bool,
+    pub(crate) log_messages_bytes_limit: Option<usize>,
+}
+
 /// A pool's shadow replay settings.
 #[derive(Debug)]
 pub(crate) struct ShadowReplayConfig {
@@ -136,6 +174,8 @@ pub(crate) struct ShadowReplayConfig {
     pub(crate) threads: usize,
     /// Upper bound of an idle speculation thread's sleep.
     pub(crate) max_idle_sleep: Duration,
+    /// Commit mode (`AGAVE_SHADOW_REPLAY_COMMIT=1`).
+    pub(crate) commit: bool,
 }
 
 /// Transactions with a higher compute-unit limit are not executed early; this
@@ -221,12 +261,26 @@ impl AccountVersions {
     }
 
     /// Whether `addresses` still have the `versions` read earlier.
+    #[cfg(test)]
     pub(crate) fn unchanged(&self, addresses: &[Pubkey], versions: &[u64]) -> bool {
         addresses.len() == versions.len()
             && addresses
                 .iter()
                 .zip(versions)
                 .all(|(address, version)| self.load(address) == *version)
+    }
+
+    /// For each of `addresses`, whether its version is no longer the one in
+    /// `versions` (all true if the lengths differ).
+    pub(crate) fn changed(&self, addresses: &[Pubkey], versions: &[u64]) -> Vec<bool> {
+        if addresses.len() != versions.len() {
+            return vec![true; addresses.len()];
+        }
+        addresses
+            .iter()
+            .zip(versions)
+            .map(|(address, version)| self.load(address) != *version)
+            .collect()
     }
 
     pub(crate) fn bump(&self, addresses: &[Pubkey]) {
@@ -262,9 +316,12 @@ pub(crate) enum Event {
     StaleSameInputsMismatch,
     ValidMatchBeforeUnblock,
     SameInputsMatchBeforeUnblock,
+    CommittedByVersion,
+    CommittedByValue,
+    CommitFallback,
 }
 
-const EVENT_COUNT: usize = 21;
+const EVENT_COUNT: usize = 24;
 
 impl Event {
     fn label(self) -> &'static str {
@@ -290,6 +347,9 @@ impl Event {
             Self::StaleSameInputsMismatch => "stale_same_inputs_mismatch",
             Self::ValidMatchBeforeUnblock => "valid_match_before_unblock",
             Self::SameInputsMatchBeforeUnblock => "same_inputs_match_before_unblock",
+            Self::CommittedByVersion => "committed_by_version",
+            Self::CommittedByValue => "committed_by_value",
+            Self::CommitFallback => "commit_fallback",
         }
     }
 }
@@ -302,15 +362,17 @@ fn task_key(task: &Task) -> TaskKey {
     (Arc::as_ptr(task) as usize, task.task_id())
 }
 
-/// Every account the scheduler locks for `transaction`: its account keys and
-/// implicit read locks (e.g. program data accounts).
-fn lock_set(transaction: &impl TransactionWithMeta) -> Vec<Pubkey> {
-    transaction
-        .account_keys()
+/// Every account the scheduler locks for `transaction`: its account keys, then
+/// its implicit read locks (e.g. program data accounts); and how many of them
+/// are account keys.
+fn lock_set(transaction: &impl TransactionWithMeta) -> (Vec<Pubkey>, usize) {
+    let account_keys = transaction.account_keys();
+    let lock_set = account_keys
         .iter()
         .chain(transaction.implicit_read_locks())
         .copied()
-        .collect()
+        .collect();
+    (lock_set, account_keys.len())
 }
 
 fn signature_of(transaction: &impl TransactionWithMeta) -> String {
@@ -318,9 +380,11 @@ fn signature_of(transaction: &impl TransactionWithMeta) -> String {
 }
 
 /// An early execution's result, kept until the real execution.
-#[derive(Debug)]
 pub(crate) struct SpeculativeResult {
+    /// The account keys, then the implicit read locks.
     lock_set: Vec<Pubkey>,
+    /// How many of `lock_set` are account keys.
+    account_keys_len: usize,
     /// Versions of `lock_set`, read before the early execution loaded anything.
     versions: Vec<u64>,
     effects: TransactionEffects,
@@ -328,6 +392,74 @@ pub(crate) struct SpeculativeResult {
     inputs: Option<LoadedInputs>,
     /// When the early result was ready.
     finished_at: Instant,
+    /// Commit mode: the whole output, recorded as replay records, and the bank
+    /// it was executed on.
+    output: Option<(LoadAndExecuteTransactionsOutput, u64)>,
+}
+
+impl fmt::Debug for SpeculativeResult {
+    // Not derived: the output has no `Debug`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpeculativeResult")
+            .field("lock_set", &self.lock_set)
+            .field("versions", &self.versions)
+            .field("effects", &self.effects)
+            .field("has_output", &self.output.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// How an early result was proven committable; see [`commit_decision`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommitBy {
+    /// No account it locks changed version.
+    Version,
+    /// Some did, but every account it loaded still has the loaded contents.
+    Value,
+}
+
+/// Commit mode: whether an early result may be committed instead of executing
+/// its transaction, which must produce exactly the same state:
+/// - `changed[i]`: whether `lock_set[i]` changed version since the early
+///   execution read it; `lock_set` is the account keys (the first
+///   `account_keys_len`) then the implicit read locks;
+/// - `program_inputs`: the loaded accounts that are executable or owned by a
+///   loader. A program's code can change without the program account
+///   changing (an upgrade rewrites program data, which is not a loaded input,
+///   and the implicit read locks can be empty), but every such change bumps
+///   the program's version (see `version_bump_set`). So these, and the
+///   implicit read locks, must be unchanged by version, never by value;
+/// - `inputs_unchanged`: whether every loaded account still has the loaded
+///   contents (called last, it loads accounts).
+///
+/// The caller also checks that the result was produced on the same bank; the
+/// bank re-checks age, status cache and nonce at commit.
+pub(crate) fn commit_decision(
+    lock_set: &[Pubkey],
+    changed: &[bool],
+    account_keys_len: usize,
+    program_inputs: &[Pubkey],
+    inputs_unchanged: impl FnOnce() -> bool,
+) -> Option<CommitBy> {
+    if lock_set.len() != changed.len() || account_keys_len > lock_set.len() {
+        return None;
+    }
+    if !changed.iter().any(|changed| *changed) {
+        return Some(CommitBy::Version);
+    }
+    if changed[account_keys_len..].iter().any(|changed| *changed) {
+        return None;
+    }
+    let program_unchanged = |program: &Pubkey| {
+        lock_set
+            .iter()
+            .position(|address| address == program)
+            .is_some_and(|index| !changed[index])
+    };
+    if !program_inputs.iter().all(program_unchanged) {
+        return None;
+    }
+    inputs_unchanged().then_some(CommitBy::Value)
 }
 
 /// The comparison events for one early result: the main one (`valid_*`,
@@ -467,6 +599,12 @@ impl Speculation {
         }
     }
 
+    /// The current version of `address` (tests).
+    #[cfg(test)]
+    pub(crate) fn version_of(&self, address: &Pubkey) -> u64 {
+        self.versions.load(address)
+    }
+
     /// Events recorded by this scheduler's speculation (tests).
     #[cfg(test)]
     pub(crate) fn count(&self, event: Event) -> u64 {
@@ -534,6 +672,18 @@ pub(crate) struct Speculated {
     unblocked_at: Option<Instant>,
     /// When the real execution started.
     real_start: Instant,
+    /// Commit mode: the output to commit instead of executing, and how it was
+    /// proven committable.
+    commit: Option<(LoadAndExecuteTransactionsOutput, CommitBy)>,
+    /// How the result was proven committable, kept after `commit` is taken.
+    commit_by: Option<CommitBy>,
+}
+
+impl Speculated {
+    /// The output to commit instead of executing, if proven committable.
+    pub(crate) fn take_commit_output(&mut self) -> Option<LoadAndExecuteTransactionsOutput> {
+        self.commit.take().map(|(output, _)| output)
+    }
 }
 
 /// An early result and the matching real one, to compare off the handlers.
@@ -552,6 +702,8 @@ pub(crate) fn new_speculation(
     versions: Arc<AccountVersions>,
     bank: &Arc<Bank>,
     max_idle_sleep: Duration,
+    // Commit mode: what replay records.
+    commit: Option<Recording>,
 ) -> (
     Arc<Speculation>,
     SchedulerSpeculation,
@@ -576,6 +728,7 @@ pub(crate) fn new_speculation(
         HandlerSpeculation {
             shared: shared.clone(),
             compares: compare_sender,
+            commit: commit.is_some(),
         },
         Speculator {
             shared,
@@ -583,6 +736,7 @@ pub(crate) fn new_speculation(
             compares: compare_receiver,
             acks: ack_sender,
             max_idle_sleep: max_idle_sleep.max(MIN_IDLE_SLEEP),
+            commit,
         },
     )
 }
@@ -695,6 +849,8 @@ impl SchedulerSpeculation {
 pub(crate) struct HandlerSpeculation {
     shared: Arc<Speculation>,
     compares: Sender<CompareJob>,
+    /// Commit mode.
+    commit: bool,
 }
 
 impl HandlerSpeculation {
@@ -703,10 +859,18 @@ impl HandlerSpeculation {
         enable_committed_effects_capture();
     }
 
-    /// Before the real execution of `task`. Returns its early result, if any,
-    /// with whether it is still valid (no account it locks changed version).
-    /// Only tasks dispatched as blocked can have been executed early.
-    pub(crate) fn before_execution(&self, task: &Task, blocked: bool) -> Option<Speculated> {
+    /// Before the real execution of `task` on `bank`. Returns its early
+    /// result, if any, with whether it is still valid (no account it locks
+    /// changed version) and, in commit mode, the output to commit instead of
+    /// executing if proven committable (see [`commit_decision`]). Must be
+    /// called while the task holds its locks, right before it executes. Only
+    /// tasks dispatched as blocked can have been executed early.
+    pub(crate) fn before_execution(
+        &self,
+        task: &Task,
+        blocked: bool,
+        bank: &Bank,
+    ) -> Option<Speculated> {
         // Discard anything a commit outside the handler loop left behind.
         drop(take_committed_effects());
         // Stop an input capture left running (e.g. by a panic).
@@ -718,30 +882,66 @@ impl HandlerSpeculation {
             return None;
         }
         let key = task_key(task);
-        let result = self.shared.take_for_execution(key)?;
-        set_committed_effects_wanted(true);
-        let valid = self
+        let mut result = self.shared.take_for_execution(key)?;
+        let changed = self
             .shared
             .versions
-            .unchanged(&result.lock_set, &result.versions);
+            .changed(&result.lock_set, &result.versions);
+        let valid = !changed.iter().any(|changed| *changed);
         let unblocked_at = self.shared.unblocked().remove(&key);
-        // Capture the real execution's inputs, to compare them with the early one's.
-        start_loaded_inputs_capture();
+        let commit = self
+            .commit
+            .then(|| Self::committable(&mut result, &changed, bank))
+            .flatten();
+        let commit_by = commit.as_ref().map(|(_, by)| *by);
+        if commit.is_none() {
+            set_committed_effects_wanted(true);
+            // Capture the real execution's inputs, to compare them with the early one's.
+            start_loaded_inputs_capture();
+        }
         Some(Speculated {
             result,
             valid,
             unblocked_at,
             real_start: Instant::now(),
+            commit,
+            commit_by,
         })
     }
 
-    /// After the real execution and BEFORE the task is reported finished:
-    /// bumps the versions of what the commit may have changed. Returns the
-    /// comparison to submit (after the task is reported finished).
+    /// Commit mode: takes the output out of `result` if it may be committed.
+    fn committable(
+        result: &mut SpeculativeResult,
+        changed: &[bool],
+        bank: &Bank,
+    ) -> Option<(LoadAndExecuteTransactionsOutput, CommitBy)> {
+        let (_, bank_id) = result.output.as_ref()?;
+        if *bank_id != bank.bank_id() {
+            return None;
+        }
+        let inputs = result.inputs.as_ref().filter(|inputs| !inputs.is_empty());
+        let programs = inputs.map(program_inputs).unwrap_or_default();
+        let by = commit_decision(
+            &result.lock_set,
+            changed,
+            result.account_keys_len,
+            &programs,
+            || inputs.is_some_and(|inputs| loaded_inputs_unchanged(bank, inputs)),
+        )?;
+        result.output.take().map(|(output, _)| (output, by))
+    }
+
+    /// After the real execution, or the commit of the early result, and
+    /// BEFORE the task is reported finished: bumps the versions of what the
+    /// commit may have changed. `committed_early`: `Some(true)` if the early
+    /// result was committed, `Some(false)` if that was attempted but the bank
+    /// asked for a normal execution. Returns the comparison to submit (after
+    /// the task is reported finished).
     pub(crate) fn after_execution(
         &self,
         task: &Task,
         speculated: Option<Speculated>,
+        committed_early: Option<bool>,
     ) -> Option<CompareJob> {
         let committed = take_committed_effects();
         // Always taken, so the capture stops.
@@ -750,6 +950,23 @@ impl HandlerSpeculation {
             self.shared.versions.bump(&transaction.version_bumps);
         }
         let speculated = speculated?;
+        match (committed_early, speculated.commit_by) {
+            // Nothing to compare with: there was no real execution.
+            (Some(true), Some(CommitBy::Version)) => {
+                self.shared.record(Event::CommittedByVersion);
+                return None;
+            }
+            (Some(true), Some(CommitBy::Value)) => {
+                self.shared.record(Event::CommittedByValue);
+                return None;
+            }
+            // Executed normally, but without capturing what to compare.
+            (Some(_), _) => {
+                self.shared.record(Event::CommitFallback);
+                return None;
+            }
+            (None, _) => {}
+        }
         Some(CompareJob {
             task: task.clone(),
             speculated,
@@ -792,6 +1009,8 @@ pub(crate) struct Speculator {
     acks: Sender<()>,
     /// Upper bound of the idle sleep, at least `MIN_IDLE_SLEEP`.
     max_idle_sleep: Duration,
+    /// Commit mode: record as replay does, and keep the whole output.
+    commit: Option<Recording>,
 }
 
 impl Speculator {
@@ -867,14 +1086,19 @@ impl Speculator {
         }
 
         // Read the versions BEFORE anything is loaded (see the module doc).
-        let lock_set = lock_set(transaction);
+        let (lock_set, account_keys_len) = lock_set(transaction);
         let versions = self.shared.versions.read(&lock_set);
 
         let batch = bank.prepare_unlocked_batch_from_single_tx(transaction);
+        let recording = self.commit.unwrap_or_default();
         let start = Instant::now();
         start_loaded_inputs_capture();
-        let output = bank
-            .speculatively_load_and_execute_transactions(&batch, &mut ExecuteTimings::default());
+        let output = bank.speculatively_load_and_execute_transactions(
+            &batch,
+            ExecutionRecordingConfig::new_single_setting(recording.record),
+            recording.log_messages_bytes_limit,
+            &mut ExecuteTimings::default(),
+        );
         // Taken right away, so the capture stops whatever the outcome.
         let inputs = take_loaded_inputs();
         SHADOW_REPLAY_DURATION_US.observe(start.elapsed().as_micros() as f64);
@@ -898,10 +1122,12 @@ impl Speculator {
         };
         let result = Box::new(SpeculativeResult {
             lock_set,
+            account_keys_len,
             versions,
             effects,
             inputs,
             finished_at: Instant::now(),
+            output: self.commit.map(|_| (output, bank.bank_id())),
         });
         if self.shared.finish(key, Some(result)) {
             Event::Speculated
@@ -919,6 +1145,7 @@ impl Speculator {
                     valid,
                     unblocked_at,
                     real_start,
+                    ..
                 },
             committed,
             real_inputs,
@@ -1010,6 +1237,7 @@ mod tests {
     fn dummy_result() -> Box<SpeculativeResult> {
         Box::new(SpeculativeResult {
             lock_set: vec![],
+            account_keys_len: 0,
             versions: vec![],
             effects: TransactionEffects {
                 stored: vec![],
@@ -1020,7 +1248,51 @@ mod tests {
             },
             inputs: None,
             finished_at: Instant::now(),
+            output: None,
         })
+    }
+
+    #[test]
+    fn test_commit_requested() {
+        assert!(commit_requested(Some("1")));
+        for value in [None, Some("0"), Some(""), Some("true"), Some(" 1")] {
+            assert!(!commit_requested(value), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn test_commit_decision() {
+        let [payer, other, program, programdata] = [0; 4].map(|_| Pubkey::new_unique());
+        // Account keys, then one implicit read lock.
+        let lock_set = [payer, other, program, programdata];
+        let decide = |changed: [bool; 4], programs: &[Pubkey], same_values: bool| {
+            commit_decision(&lock_set, &changed, 3, programs, || same_values)
+        };
+        // Nothing changed: by version, whatever the values.
+        assert_eq!(
+            decide([false; 4], &[program], false),
+            Some(CommitBy::Version)
+        );
+        // A non-program account changed version: by value only.
+        assert_eq!(
+            decide([true, false, false, false], &[program], true),
+            Some(CommitBy::Value)
+        );
+        assert_eq!(decide([true, false, false, false], &[program], false), None);
+        // A program changed version (e.g. upgraded): never, even with the same values.
+        assert_eq!(decide([false, false, true, false], &[program], true), None);
+        // An implicit read lock (program data) changed: never.
+        assert_eq!(decide([false, false, false, true], &[program], true), None);
+        // A program input missing from the lock set: never by value.
+        assert_eq!(
+            decide([true, false, false, false], &[Pubkey::new_unique()], true),
+            None
+        );
+        // Inconsistent lengths: never.
+        assert_eq!(
+            commit_decision(&lock_set, &[false; 3], 3, &[], || true),
+            None
+        );
     }
 
     #[test]
