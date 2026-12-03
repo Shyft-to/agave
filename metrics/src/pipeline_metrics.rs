@@ -449,6 +449,25 @@ pub static SHADOW_REPLAY_ENABLED: LazyLock<prometheus::Gauge> = LazyLock::new(||
 /// - `committed_unprocessed`: the real execution committed nothing to compare
 ///   with (the block failed);
 /// - `compare_dropped`: the comparison queue was full; not compared.
+///
+/// Input comparison, counted in addition to the above: both executions record
+/// the accounts they loaded, as loaded (before the transaction changed them):
+/// - `valid_inputs_differ`: valid, yet the inputs differ. Must stay 0; anything
+///   else means the version rule misses a change;
+/// - `stale_same_inputs_match` / `stale_same_inputs_mismatch`: stale, yet the
+///   inputs are identical (an account was rewritten with the same contents, or
+///   a failed transaction's write locks were counted as changes). A
+///   validation by value would have accepted these; `..._mismatch` is a
+///   difference from an input the capture does not cover and must stay near 0;
+/// - `inputs_unavailable`: an execution's inputs were not captured; not
+///   compared by value.
+///
+/// Timing, counted in addition, for usable results (`valid_match` and
+/// `stale_same_inputs_match`):
+/// - `valid_match_before_unblock` / `same_inputs_match_before_unblock`: the
+///   early result was ready before the scheduler released the transaction to
+///   the handlers. That is shortly after its last blocker committed, and the
+///   comparison is against that release, not the commit itself.
 pub static SHADOW_REPLAY_TOTAL: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
     crate::prometheus_metrics::register_int_counter_vec(
         "agave_shadow_replay_total",
@@ -484,6 +503,17 @@ pub static SHADOW_REPLAY_SESSION_END_WAIT_US: LazyLock<Histogram> = LazyLock::ne
     register_histogram(
         "agave_shadow_replay_session_end_wait_us",
         "Time a block's end waited for outstanding shadow executions, in microseconds",
+    )
+});
+
+/// Shadow replay: for each usable early result (see `SHADOW_REPLAY_TOTAL`),
+/// how long it was ready before its real execution started, in microseconds.
+/// Includes the time the transaction waited for its blockers and, once
+/// released, for a handler thread.
+pub static SHADOW_REPLAY_READY_LEAD_US: LazyLock<Histogram> = LazyLock::new(|| {
+    register_histogram(
+        "agave_shadow_replay_ready_lead_us",
+        "How long a usable shadow result was ready before the real execution, in microseconds",
     )
 });
 
@@ -957,6 +987,8 @@ mod tests {
         SHADOW_REPLAY_COMPARE_DROPPED.get();
         SHADOW_REPLAY_DURATION_US.observe(0.0);
         SHADOW_REPLAY_SESSION_END_WAIT_US.observe(0.0);
+        SHADOW_REPLAY_READY_LEAD_US.observe(0.0);
+        SHADOW_REPLAY_TOTAL.with_label_values(&["stale_same_inputs_match"]);
 
         // Resolves all queue x part children of the replay task histogram.
         for (queue, children) in REPLAY_TASK_QUEUES

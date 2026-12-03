@@ -38,14 +38,15 @@ use {
     log::warn,
     solana_metrics::pipeline_metrics::{
         SHADOW_REPLAY_COMPARE_DROPPED, SHADOW_REPLAY_DURATION_US, SHADOW_REPLAY_QUEUE_FULL,
-        SHADOW_REPLAY_SESSION_END_WAIT_US, SHADOW_REPLAY_TOTAL,
+        SHADOW_REPLAY_READY_LEAD_US, SHADOW_REPLAY_SESSION_END_WAIT_US, SHADOW_REPLAY_TOTAL,
     },
     solana_pubkey::Pubkey,
     solana_runtime::{
         bank::Bank,
         transaction_execution::{
-            TransactionEffects, enable_committed_effects_capture, is_speculation_candidate,
-            set_committed_effects_wanted, take_committed_effects, transaction_effects,
+            LoadedInputs, TransactionEffects, enable_committed_effects_capture,
+            is_speculation_candidate, set_committed_effects_wanted, start_loaded_inputs_capture,
+            take_committed_effects, take_loaded_inputs, transaction_effects,
         },
     },
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
@@ -53,7 +54,7 @@ use {
     solana_transaction_error::TransactionError,
     solana_unified_scheduler_logic::{OrderedTaskId, Task},
     std::{
-        collections::HashMap,
+        collections::{HashMap, HashSet},
         fmt,
         sync::{
             Arc, Mutex, MutexGuard, PoisonError, Weak,
@@ -97,6 +98,35 @@ pub(crate) fn speculation_threads_from_env() -> usize {
     speculation_threads(std::env::var(SHADOW_REPLAY_THREADS_ENV).ok().as_deref())
 }
 
+/// Upper bound of an idle speculation thread's sleep, in microseconds; see
+/// [`max_idle_sleep`].
+pub(crate) const SHADOW_REPLAY_MAX_IDLE_SLEEP_ENV: &str = "AGAVE_SHADOW_REPLAY_MAX_IDLE_SLEEP_US";
+pub(crate) const DEFAULT_MAX_IDLE_SLEEP: Duration = Duration::from_micros(100);
+const MAX_IDLE_SLEEP_LIMIT: Duration = Duration::from_millis(1);
+
+/// The idle-sleep cap for an `AGAVE_SHADOW_REPLAY_MAX_IDLE_SLEEP_US` value: a
+/// number of microseconds clamped to `MIN_IDLE_SLEEP..=MAX_IDLE_SLEEP_LIMIT`
+/// (50 to 1000), or [`DEFAULT_MAX_IDLE_SLEEP`] if unset or not a number. A
+/// shorter cap makes an idle thread notice new requests sooner (fewer
+/// `too_late`) at the cost of more wakeups.
+pub(crate) fn max_idle_sleep(value: Option<&str>) -> Duration {
+    value
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_MAX_IDLE_SLEEP, |micros| {
+            Duration::from_micros(micros).clamp(MIN_IDLE_SLEEP, MAX_IDLE_SLEEP_LIMIT)
+        })
+}
+
+/// [`max_idle_sleep`] for the environment.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn max_idle_sleep_from_env() -> Duration {
+    max_idle_sleep(
+        std::env::var(SHADOW_REPLAY_MAX_IDLE_SLEEP_ENV)
+            .ok()
+            .as_deref(),
+    )
+}
+
 /// A pool's shadow replay settings.
 #[derive(Debug)]
 pub(crate) struct ShadowReplayConfig {
@@ -104,6 +134,8 @@ pub(crate) struct ShadowReplayConfig {
     pub(crate) versions: Arc<AccountVersions>,
     /// Speculation threads per scheduler, at least 1.
     pub(crate) threads: usize,
+    /// Upper bound of an idle speculation thread's sleep.
+    pub(crate) max_idle_sleep: Duration,
 }
 
 /// Transactions with a higher compute-unit limit are not executed early; this
@@ -124,10 +156,11 @@ pub(crate) const PRODUCTION_VERSION_BITS: u32 = 20;
 
 // The speculation threads poll instead of blocking in recv(), so the scheduler
 // and handler threads never pay for waking them up (same design as the conflict
-// analyzer). An idle thread wakes up at most about 1000 times a second; idle
-// pooled schedulers keep their threads, so this applies to them too.
+// analyzer). An idle thread sleeps from this up to its cap (`max_idle_sleep`),
+// doubling each time: at the default 100 µs cap it wakes up about 10,000 times
+// a second (1000 at a 1 ms cap). Idle pooled schedulers keep their threads, so
+// this applies to them too.
 const MIN_IDLE_SLEEP: Duration = Duration::from_micros(50);
-const MAX_IDLE_SLEEP: Duration = Duration::from_millis(1);
 
 /// At most this many `valid_mismatch` transactions are logged per process.
 const MAX_MISMATCH_LOGS: u64 = 100;
@@ -223,9 +256,15 @@ pub(crate) enum Event {
     StaleMismatch,
     CommittedUnprocessed,
     CompareDropped,
+    InputsUnavailable,
+    ValidInputsDiffer,
+    StaleSameInputsMatch,
+    StaleSameInputsMismatch,
+    ValidMatchBeforeUnblock,
+    SameInputsMatchBeforeUnblock,
 }
 
-const EVENT_COUNT: usize = 15;
+const EVENT_COUNT: usize = 21;
 
 impl Event {
     fn label(self) -> &'static str {
@@ -245,6 +284,12 @@ impl Event {
             Self::StaleMismatch => "stale_mismatch",
             Self::CommittedUnprocessed => "committed_unprocessed",
             Self::CompareDropped => "compare_dropped",
+            Self::InputsUnavailable => "inputs_unavailable",
+            Self::ValidInputsDiffer => "valid_inputs_differ",
+            Self::StaleSameInputsMatch => "stale_same_inputs_match",
+            Self::StaleSameInputsMismatch => "stale_same_inputs_mismatch",
+            Self::ValidMatchBeforeUnblock => "valid_match_before_unblock",
+            Self::SameInputsMatchBeforeUnblock => "same_inputs_match_before_unblock",
         }
     }
 }
@@ -279,6 +324,56 @@ pub(crate) struct SpeculativeResult {
     /// Versions of `lock_set`, read before the early execution loaded anything.
     versions: Vec<u64>,
     effects: TransactionEffects,
+    /// The accounts the early execution loaded, `None` if not captured.
+    inputs: Option<LoadedInputs>,
+    /// When the early result was ready.
+    finished_at: Instant,
+}
+
+/// The comparison events for one early result: the main one (`valid_*`,
+/// `stale_*` or `committed_unprocessed`), then the input comparison's, then the
+/// timing one; see `agave_shadow_replay_total`.
+/// - `valid`: no account it locks changed version;
+/// - `matched`: whether its effects equal the committed ones (`None`: nothing
+///   was committed);
+/// - `same_inputs`: whether both executions loaded the same accounts (`None`:
+///   not captured);
+/// - `ready_before_unblock`: whether it was ready before the scheduler
+///   released the transaction to the handlers.
+pub(crate) fn comparison_events(
+    valid: bool,
+    matched: Option<bool>,
+    same_inputs: Option<bool>,
+    ready_before_unblock: bool,
+) -> [Option<Event>; 3] {
+    let Some(matched) = matched else {
+        return [Some(Event::CommittedUnprocessed), None, None];
+    };
+    let main = match (valid, matched) {
+        (true, true) => Event::ValidMatch,
+        (true, false) => Event::ValidMismatch,
+        (false, true) => Event::StaleMatch,
+        (false, false) => Event::StaleMismatch,
+    };
+    let inputs = match (same_inputs, valid, matched) {
+        (None, _, _) => Some(Event::InputsUnavailable),
+        (Some(false), true, _) => Some(Event::ValidInputsDiffer),
+        (Some(true), false, true) => Some(Event::StaleSameInputsMatch),
+        (Some(true), false, false) => Some(Event::StaleSameInputsMismatch),
+        (Some(true), true, _) | (Some(false), false, _) => None,
+    };
+    let timing = match (ready_before_unblock && matched, valid, same_inputs) {
+        (true, true, _) => Some(Event::ValidMatchBeforeUnblock),
+        (true, false, Some(true)) => Some(Event::SameInputsMatchBeforeUnblock),
+        _ => None,
+    };
+    [Some(main), inputs, timing]
+}
+
+/// Whether an early result could have been used: it matched and is valid by
+/// version, or by value (same inputs).
+fn is_usable(valid: bool, matched: Option<bool>, same_inputs: Option<bool>) -> bool {
+    matched == Some(true) && (valid || same_inputs == Some(true))
 }
 
 #[derive(Debug)]
@@ -294,6 +389,9 @@ enum Entry {
 pub(crate) struct Speculation {
     versions: Arc<AccountVersions>,
     table: Mutex<HashMap<TaskKey, Entry>>,
+    /// When the scheduler released each task that was offered for an early
+    /// execution; taken by the handler that executes it. Cleared every session.
+    unblocked: Mutex<HashMap<TaskKey, Instant>>,
     cancelled: AtomicBool,
     counts: [AtomicU64; EVENT_COUNT],
     /// Tests: the early execution of this task panics.
@@ -314,6 +412,7 @@ impl Speculation {
         Self {
             versions,
             table: Mutex::default(),
+            unblocked: Mutex::default(),
             cancelled: AtomicBool::new(false),
             counts: std::array::from_fn(|_| AtomicU64::new(0)),
             #[cfg(test)]
@@ -343,6 +442,12 @@ impl Speculation {
 
     fn table(&self) -> MutexGuard<'_, HashMap<TaskKey, Entry>> {
         self.table.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn unblocked(&self) -> MutexGuard<'_, HashMap<TaskKey, Instant>> {
+        self.unblocked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn record(&self, event: Event) {
@@ -420,12 +525,24 @@ pub(crate) struct SpeculationRequest {
     bank: Arc<Bank>,
 }
 
+/// An early result taken by the handler executing its transaction for real.
+pub(crate) struct Speculated {
+    result: Box<SpeculativeResult>,
+    /// No account it locks changed version.
+    valid: bool,
+    /// When the scheduler released the transaction to the handlers.
+    unblocked_at: Option<Instant>,
+    /// When the real execution started.
+    real_start: Instant,
+}
+
 /// An early result and the matching real one, to compare off the handlers.
 pub(crate) struct CompareJob {
     task: Task,
-    speculative: Box<SpeculativeResult>,
-    valid: bool,
+    speculated: Speculated,
     committed: Option<TransactionEffects>,
+    /// The accounts the real execution loaded, `None` if not captured.
+    real_inputs: Option<LoadedInputs>,
 }
 
 /// Creates the speculation parts of one scheduler: the shared state (kept by
@@ -434,6 +551,7 @@ pub(crate) struct CompareJob {
 pub(crate) fn new_speculation(
     versions: Arc<AccountVersions>,
     bank: &Arc<Bank>,
+    max_idle_sleep: Duration,
 ) -> (
     Arc<Speculation>,
     SchedulerSpeculation,
@@ -453,6 +571,7 @@ pub(crate) fn new_speculation(
             acks: ack_receiver,
             bank: Arc::downgrade(bank),
             outstanding: 0,
+            offered: HashSet::new(),
         },
         HandlerSpeculation {
             shared: shared.clone(),
@@ -463,6 +582,7 @@ pub(crate) fn new_speculation(
             requests: request_receiver,
             compares: compare_receiver,
             acks: ack_sender,
+            max_idle_sleep: max_idle_sleep.max(MIN_IDLE_SLEEP),
         },
     )
 }
@@ -487,6 +607,8 @@ pub(crate) struct SchedulerSpeculation {
     acks: Receiver<()>,
     bank: Weak<Bank>,
     outstanding: usize,
+    /// Tasks offered this session and not released yet (scheduler thread only).
+    offered: HashSet<TaskKey>,
 }
 
 impl SchedulerSpeculation {
@@ -496,14 +618,26 @@ impl SchedulerSpeculation {
         let Some(bank) = self.bank.upgrade() else {
             return;
         };
+        let key = task_key(&task);
         if self
             .requests
             .try_send(SpeculationRequest { task, bank })
             .is_ok()
         {
             self.outstanding = self.outstanding.saturating_add(1);
+            self.offered.insert(key);
         } else {
             self.shared.record(Event::QueueFull);
+        }
+    }
+
+    /// The scheduler released `task` to the handlers: its last blocker has
+    /// committed. Records when, for the tasks offered for an early execution
+    /// only (metrics: `*_before_unblock`, see `comparison_events`).
+    pub(crate) fn on_unblocked(&mut self, task: &Task) {
+        let key = task_key(task);
+        if self.offered.remove(&key) {
+            self.shared.unblocked().insert(key, Instant::now());
         }
     }
 
@@ -520,6 +654,8 @@ impl SchedulerSpeculation {
     /// executed (at most one per speculation thread) are waited for.
     pub(crate) fn wait_for_outstanding(&mut self) {
         self.shared.cancelled.store(true, Ordering::Relaxed);
+        // All of the session's tasks are done; none will be released any more.
+        self.offered.clear();
         if self.outstanding == 0 {
             return;
         }
@@ -549,6 +685,7 @@ impl SchedulerSpeculation {
     /// After the session's result was sent: forgets the session's results.
     pub(crate) fn reset_for_next_session(&self) {
         self.shared.table().clear();
+        self.shared.unblocked().clear();
         self.shared.cancelled.store(false, Ordering::Relaxed);
     }
 }
@@ -567,28 +704,35 @@ impl HandlerSpeculation {
     }
 
     /// Before the real execution of `task`. Returns its early result, if any,
-    /// and whether it is still valid (no account it locks changed version).
+    /// with whether it is still valid (no account it locks changed version).
     /// Only tasks dispatched as blocked can have been executed early.
-    pub(crate) fn before_execution(
-        &self,
-        task: &Task,
-        blocked: bool,
-    ) -> Option<(Box<SpeculativeResult>, bool)> {
+    pub(crate) fn before_execution(&self, task: &Task, blocked: bool) -> Option<Speculated> {
         // Discard anything a commit outside the handler loop left behind.
         drop(take_committed_effects());
+        // Stop an input capture left running (e.g. by a panic).
+        drop(take_loaded_inputs());
         // Full effects (account clones) only for a task that will be compared;
         // set for every task, so no previous setting carries over.
         set_committed_effects_wanted(false);
         if !blocked {
             return None;
         }
-        let speculative = self.shared.take_for_execution(task_key(task))?;
+        let key = task_key(task);
+        let result = self.shared.take_for_execution(key)?;
         set_committed_effects_wanted(true);
         let valid = self
             .shared
             .versions
-            .unchanged(&speculative.lock_set, &speculative.versions);
-        Some((speculative, valid))
+            .unchanged(&result.lock_set, &result.versions);
+        let unblocked_at = self.shared.unblocked().remove(&key);
+        // Capture the real execution's inputs, to compare them with the early one's.
+        start_loaded_inputs_capture();
+        Some(Speculated {
+            result,
+            valid,
+            unblocked_at,
+            real_start: Instant::now(),
+        })
     }
 
     /// After the real execution and BEFORE the task is reported finished:
@@ -597,21 +741,23 @@ impl HandlerSpeculation {
     pub(crate) fn after_execution(
         &self,
         task: &Task,
-        speculated: Option<(Box<SpeculativeResult>, bool)>,
+        speculated: Option<Speculated>,
     ) -> Option<CompareJob> {
         let committed = take_committed_effects();
+        // Always taken, so the capture stops.
+        let real_inputs = take_loaded_inputs();
         for transaction in &committed {
             self.shared.versions.bump(&transaction.version_bumps);
         }
-        let (speculative, valid) = speculated?;
+        let speculated = speculated?;
         Some(CompareJob {
             task: task.clone(),
-            speculative,
-            valid,
+            speculated,
             committed: committed
                 .into_iter()
                 .next()
                 .and_then(|transaction| transaction.effects),
+            real_inputs,
         })
     }
 
@@ -644,6 +790,8 @@ pub(crate) struct Speculator {
     requests: Receiver<SpeculationRequest>,
     compares: Receiver<CompareJob>,
     acks: Sender<()>,
+    /// Upper bound of the idle sleep, at least `MIN_IDLE_SLEEP`.
+    max_idle_sleep: Duration,
 }
 
 impl Speculator {
@@ -685,7 +833,7 @@ impl Speculator {
                 idle_sleep = MIN_IDLE_SLEEP;
             } else if requests_open || compares_open {
                 sleep(idle_sleep);
-                idle_sleep = idle_sleep.saturating_mul(2).min(MAX_IDLE_SLEEP);
+                idle_sleep = idle_sleep.saturating_mul(2).min(self.max_idle_sleep);
             }
         }
     }
@@ -724,8 +872,11 @@ impl Speculator {
 
         let batch = bank.prepare_unlocked_batch_from_single_tx(transaction);
         let start = Instant::now();
+        start_loaded_inputs_capture();
         let output = bank
             .speculatively_load_and_execute_transactions(&batch, &mut ExecuteTimings::default());
+        // Taken right away, so the capture stops whatever the outcome.
+        let inputs = take_loaded_inputs();
         SHADOW_REPLAY_DURATION_US.observe(start.elapsed().as_micros() as f64);
         drop(batch);
 
@@ -749,6 +900,8 @@ impl Speculator {
             lock_set,
             versions,
             effects,
+            inputs,
+            finished_at: Instant::now(),
         });
         if self.shared.finish(key, Some(result)) {
             Event::Speculated
@@ -760,20 +913,27 @@ impl Speculator {
     fn compare(&self, job: CompareJob) {
         let CompareJob {
             task,
-            speculative,
-            valid,
+            speculated:
+                Speculated {
+                    result,
+                    valid,
+                    unblocked_at,
+                    real_start,
+                },
             committed,
+            real_inputs,
         } = job;
-        let event = match committed {
-            None => Event::CommittedUnprocessed,
-            Some(committed) => match (valid, speculative.effects == committed) {
-                (true, true) => Event::ValidMatch,
-                (true, false) => Event::ValidMismatch,
-                (false, true) => Event::StaleMatch,
-                (false, false) => Event::StaleMismatch,
-            },
+        let matched = committed.map(|committed| result.effects == committed);
+        let same_inputs = match (&result.inputs, &real_inputs) {
+            (Some(early), Some(real)) if !early.is_empty() && !real.is_empty() => {
+                Some(early == real)
+            }
+            _ => None,
         };
-        if event == Event::ValidMismatch
+        let ready_before_unblock =
+            unblocked_at.is_some_and(|unblocked_at| result.finished_at <= unblocked_at);
+        let events = comparison_events(valid, matched, same_inputs, ready_before_unblock);
+        if events[0] == Some(Event::ValidMismatch)
             && MISMATCH_LOGS.fetch_add(1, Ordering::Relaxed) < MAX_MISMATCH_LOGS
         {
             warn!(
@@ -782,7 +942,16 @@ impl Speculator {
                 signature_of(task.transaction())
             );
         }
-        self.shared.record(event);
+        if is_usable(valid, matched, same_inputs) {
+            SHADOW_REPLAY_READY_LEAD_US.observe(
+                real_start
+                    .saturating_duration_since(result.finished_at)
+                    .as_micros() as f64,
+            );
+        }
+        for event in events.into_iter().flatten() {
+            self.shared.record(event);
+        }
     }
 }
 
@@ -849,7 +1018,92 @@ mod tests {
                 fee_details: Default::default(),
                 loaded_accounts_data_size: 0,
             },
+            inputs: None,
+            finished_at: Instant::now(),
         })
+    }
+
+    #[test]
+    fn test_comparison_events() {
+        use Event::*;
+        // Nothing committed: only that.
+        for valid in [true, false] {
+            assert_eq!(
+                comparison_events(valid, None, Some(true), true),
+                [Some(CommittedUnprocessed), None, None]
+            );
+        }
+        // Valid by version.
+        assert_eq!(
+            comparison_events(true, Some(true), Some(true), true),
+            [Some(ValidMatch), None, Some(ValidMatchBeforeUnblock)]
+        );
+        assert_eq!(
+            comparison_events(true, Some(true), Some(true), false),
+            [Some(ValidMatch), None, None]
+        );
+        assert_eq!(
+            comparison_events(true, Some(true), Some(false), true),
+            [
+                Some(ValidMatch),
+                Some(ValidInputsDiffer),
+                Some(ValidMatchBeforeUnblock)
+            ]
+        );
+        assert_eq!(
+            comparison_events(true, Some(false), Some(true), true),
+            [Some(ValidMismatch), None, None]
+        );
+        assert_eq!(
+            comparison_events(true, Some(true), None, false),
+            [Some(ValidMatch), Some(InputsUnavailable), None]
+        );
+        // Stale by version, same inputs: valid by value.
+        assert_eq!(
+            comparison_events(false, Some(true), Some(true), true),
+            [
+                Some(StaleMatch),
+                Some(StaleSameInputsMatch),
+                Some(SameInputsMatchBeforeUnblock)
+            ]
+        );
+        assert_eq!(
+            comparison_events(false, Some(true), Some(true), false),
+            [Some(StaleMatch), Some(StaleSameInputsMatch), None]
+        );
+        assert_eq!(
+            comparison_events(false, Some(false), Some(true), true),
+            [Some(StaleMismatch), Some(StaleSameInputsMismatch), None]
+        );
+        // Stale with different inputs: nothing extra, also when it happened to match.
+        assert_eq!(
+            comparison_events(false, Some(true), Some(false), true),
+            [Some(StaleMatch), None, None]
+        );
+        assert_eq!(
+            comparison_events(false, Some(false), Some(false), true),
+            [Some(StaleMismatch), None, None]
+        );
+        assert_eq!(
+            comparison_events(false, Some(true), None, true),
+            [Some(StaleMatch), Some(InputsUnavailable), None]
+        );
+
+        assert!(is_usable(true, Some(true), None));
+        assert!(is_usable(false, Some(true), Some(true)));
+        assert!(!is_usable(false, Some(true), Some(false)));
+        assert!(!is_usable(true, Some(false), Some(true)));
+        assert!(!is_usable(true, None, Some(true)));
+    }
+
+    #[test]
+    fn test_max_idle_sleep() {
+        assert_eq!(max_idle_sleep(None), DEFAULT_MAX_IDLE_SLEEP);
+        assert_eq!(max_idle_sleep(Some("soon")), DEFAULT_MAX_IDLE_SLEEP);
+        assert_eq!(max_idle_sleep(Some("-5")), DEFAULT_MAX_IDLE_SLEEP);
+        assert_eq!(max_idle_sleep(Some(" 200 ")), Duration::from_micros(200));
+        assert_eq!(max_idle_sleep(Some("0")), MIN_IDLE_SLEEP);
+        assert_eq!(max_idle_sleep(Some("1000000")), MAX_IDLE_SLEEP_LIMIT);
     }
 
     #[test]

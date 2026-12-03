@@ -7003,7 +7003,10 @@ impl InvokeContextCallback for Bank {
 
 impl AccountLoadCallback for Bank {
     fn get_account_shared_data(&self, pubkey: &Pubkey) -> Option<AccountSharedData> {
-        self.get_account(pubkey)
+        let account = self.get_account(pubkey);
+        // Shadow replay only: a no-op unless input capture was started on this thread.
+        crate::transaction_execution::record_loaded_input(pubkey, account.as_ref());
+        account
     }
 }
 
@@ -7013,7 +7016,10 @@ impl TransactionProcessingCallback for Bank {
         pubkey: &Pubkey,
         load_filter: impl Fn(u64, &Pubkey, usize) -> bool,
     ) -> Option<AccountSharedData> {
-        self.get_account_if(pubkey, load_filter)
+        let account = self.get_account_if(pubkey, load_filter);
+        // Shadow replay only: a no-op unless input capture was started on this thread.
+        crate::transaction_execution::record_loaded_input(pubkey, account.as_ref());
+        account
     }
 }
 
@@ -7678,7 +7684,9 @@ impl ExecuteTimingsSnapshot {
             .observe((after.detail_deserialize - self.detail_deserialize) as f64);
         detail
             .with_label_values(&["get_or_create_executor"])
-            .observe((after.detail_get_or_create_executor - self.detail_get_or_create_executor) as f64);
+            .observe(
+                (after.detail_get_or_create_executor - self.detail_get_or_create_executor) as f64,
+            );
         detail
             .with_label_values(&["create_executor_register_syscalls"])
             .observe((after.detail_register_syscalls - self.detail_register_syscalls) as f64);
