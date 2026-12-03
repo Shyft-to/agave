@@ -7093,8 +7093,9 @@ impl TransactionProcessingCallback for Bank {
             .map(|(account, _slot)| account)
     }
 
-    fn inspect_account(&self, _address: &Pubkey, _account_state: AccountState, _is_writable: bool) {
-        // nothing to do here
+    fn inspect_account(&self, address: &Pubkey, account_state: AccountState, _is_writable: bool) {
+        // Shadow replay only: a no-op unless input capture was started on this thread.
+        crate::transaction_execution::record_loaded_input(address, &account_state);
     }
 }
 

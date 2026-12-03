@@ -29,6 +29,7 @@ use {
         },
         transaction_processor::ExecutionRecordingConfig,
     },
+    solana_svm_callback::AccountState,
     solana_svm_timings::{ExecuteTimingType, ExecuteTimings},
     solana_svm_transaction::svm_message::SVMMessage,
     solana_transaction::sanitized::SanitizedTransaction,
@@ -77,6 +78,56 @@ pub(crate) fn record_committed_accounts<'a>(addresses: impl IntoIterator<Item = 
         if let Some(captured) = captured {
             captured.clear();
             captured.extend(addresses.into_iter().copied());
+        }
+    });
+}
+
+/// The accounts one execution loaded, as they were before it changed anything:
+/// address and state (`None`: the account did not exist). Sorted by address;
+/// the first load of each address is kept.
+///
+/// Covers the accounts `TransactionProcessingCallback::inspect_account` sees:
+/// the fee payer, a durable nonce and every account key. Not covered: the
+/// instructions sysvar (built from the message), upgradeable program data and
+/// the program cache, and sysvars read by programs (constant for a bank).
+pub type LoadedInputs = Vec<(Pubkey, Option<AccountSharedData>)>;
+
+thread_local! {
+    /// Accounts loaded by executions on this thread since
+    /// `start_loaded_inputs_capture`, or `None` while capture is off (the
+    /// default).
+    static LOADED_INPUTS: RefCell<Option<LoadedInputs>> = const { RefCell::new(None) };
+}
+
+/// Starts capturing, on the current thread, the accounts executions load (see
+/// `take_loaded_inputs`), discarding anything captured before. Used by shadow
+/// replay to compare the inputs of an early and a real execution.
+pub fn start_loaded_inputs_capture() {
+    LOADED_INPUTS.set(Some(Vec::new()));
+}
+
+/// Stops capturing on the current thread and returns what was loaded since
+/// `start_loaded_inputs_capture`, or `None` if capture was not started.
+pub fn take_loaded_inputs() -> Option<LoadedInputs> {
+    LOADED_INPUTS.take().map(|mut inputs| {
+        // Stable, so the first load of each address stays first.
+        inputs.sort_by_key(|(address, _)| *address);
+        inputs.dedup_by_key(|(address, _)| *address);
+        inputs
+    })
+}
+
+/// Called by `Bank`'s `TransactionProcessingCallback::inspect_account`, i.e.
+/// for each transaction account before the transaction changes it. A no-op
+/// unless capture was started on this thread.
+pub(crate) fn record_loaded_input(address: &Pubkey, state: &AccountState) {
+    LOADED_INPUTS.with_borrow_mut(|captured| {
+        if let Some(captured) = captured {
+            let account = match state {
+                AccountState::Alive(account) => Some((*account).clone()),
+                AccountState::Dead => None,
+            };
+            captured.push((*address, account));
         }
     });
 }
@@ -1057,6 +1108,67 @@ mod tests {
                 .as_ref()
                 .is_some_and(|effects| effects.status.is_ok())
         );
+    }
+
+    #[test]
+    fn test_loaded_inputs_capture() {
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10 * LAMPORTS_PER_SOL);
+        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let recipient = Pubkey::new_unique();
+        let tx = RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
+            &mint_keypair,
+            &recipient,
+            LAMPORTS_PER_SOL,
+            bank.last_blockhash(),
+        ));
+        let mint_balance = bank.get_balance(&mint_keypair.pubkey());
+
+        // Off by default.
+        drop(speculate(&bank, &tx));
+        assert_eq!(take_loaded_inputs(), None);
+
+        start_loaded_inputs_capture();
+        drop(speculate(&bank, &tx));
+        let speculative = take_loaded_inputs().unwrap();
+        // Taking stops the capture.
+        drop(speculate(&bank, &tx));
+        assert_eq!(take_loaded_inputs(), None);
+
+        let mut expected_addresses = vec![
+            mint_keypair.pubkey(),
+            recipient,
+            solana_sdk_ids::system_program::id(),
+        ];
+        expected_addresses.sort();
+        assert_eq!(
+            speculative
+                .iter()
+                .map(|(address, _)| *address)
+                .collect::<Vec<_>>(),
+            expected_addresses
+        );
+        let state = |address: Pubkey| {
+            speculative
+                .iter()
+                .find(|(loaded, _)| *loaded == address)
+                .and_then(|(_, account)| account.clone())
+        };
+        assert_eq!(state(recipient), None);
+        // As loaded, before the fee was charged.
+        assert_eq!(
+            state(mint_keypair.pubkey()).map(|account| account.lamports()),
+            Some(mint_balance)
+        );
+
+        // The real execution of the same transaction on the same state loads the same inputs.
+        start_loaded_inputs_capture();
+        commit_and_capture(&bank, &tx);
+        assert_eq!(take_loaded_inputs(), Some(speculative));
+        assert_eq!(bank.transaction_count(), 1);
     }
 
     #[test]

@@ -484,15 +484,19 @@ where
         #[cfg(not(test))]
         if speculation::shadow_replay_requested_by_env() {
             let threads = speculation::speculation_threads_from_env();
+            let max_idle_sleep = speculation::max_idle_sleep_from_env();
             info!(
                 "shadow replay enabled ({}=1): blocked transactions are also executed early on \
-                 {threads} speculation thread(s) per scheduler ({}) and compared, never committed",
+                 {threads} speculation thread(s) per scheduler ({}), idle sleep up to \
+                 {max_idle_sleep:?} ({}), and compared, never committed",
                 speculation::SHADOW_REPLAY_ENV,
                 speculation::SHADOW_REPLAY_THREADS_ENV,
+                speculation::SHADOW_REPLAY_MAX_IDLE_SLEEP_ENV,
             );
             let _ = scheduler_pool.shadow_replay.set(ShadowReplayConfig {
                 versions: Arc::new(AccountVersions::new(speculation::PRODUCTION_VERSION_BITS)),
                 threads,
+                max_idle_sleep,
             });
         }
         SHADOW_REPLAY_ENABLED.set(if scheduler_pool.shadow_replay.get().is_some() {
@@ -1327,8 +1331,11 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
         let (mut scheduler_speculation, handler_speculation, speculator) =
             match self.pool.shadow_replay.get() {
                 Some(config) => {
-                    let (shared, scheduler, handler, speculator) =
-                        speculation::new_speculation(config.versions.clone(), context.bank());
+                    let (shared, scheduler, handler, speculator) = speculation::new_speculation(
+                        config.versions.clone(),
+                        context.bank(),
+                        config.max_idle_sleep,
+                    );
                     self.speculation = Some(shared);
                     (
                         Some(scheduler),
@@ -1543,6 +1550,10 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                                 let task = state_machine
                                     .schedule_next_unblocked_task()
                                     .expect("unblocked task");
+                                // Shadow replay (metrics only): when its blockers are done.
+                                if let Some(speculation) = scheduler_speculation.as_mut() {
+                                    speculation.on_unblocked(&task);
+                                }
                                 runnable_task_sender.send_payload(task).unwrap();
                             },
                             recv(new_task_receiver) -> message => {
@@ -4241,6 +4252,7 @@ mod tests {
             .set(ShadowReplayConfig {
                 versions: Arc::new(AccountVersions::new(20)),
                 threads,
+                max_idle_sleep: speculation::DEFAULT_MAX_IDLE_SLEEP,
             })
             .unwrap();
         pool
@@ -4419,6 +4431,92 @@ mod tests {
         ] {
             assert_eq!(speculation.count(event), 0, "{event:?}");
         }
+        // Both executions' inputs were captured and are the same, and the early result was
+        // ready before task 0 committed (it finished while task 0 was held).
+        assert_eq!(
+            speculation.count(speculation::Event::ValidMatchBeforeUnblock),
+            1
+        );
+        for event in [
+            speculation::Event::InputsUnavailable,
+            speculation::Event::ValidInputsDiffer,
+            speculation::Event::StaleSameInputsMatch,
+            speculation::Event::StaleSameInputsMismatch,
+        ] {
+            assert_eq!(speculation.count(event), 0, "{event:?}");
+        }
+    }
+
+    /// tx0 and tx1 have different payers and recipients, and both write-lock `shared`, which
+    /// neither instruction touches. tx0 transfers `tx0_lamports` from the mint (10 SOL). The bank
+    /// forks are returned to be kept alive (the program cache only holds a weak reference).
+    fn shared_lock_pair(
+        tx0_lamports: u64,
+    ) -> (
+        Arc<Bank>,
+        Arc<RwLock<BankForks>>,
+        ReplayTransaction,
+        ReplayTransaction,
+    ) {
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10_000_000_000);
+        let bank = Bank::new_for_tests(&genesis_config);
+        let (bank, bank_forks) = setup_dummy_fork_graph(bank);
+        let other_payer = Keypair::new();
+        let other_payer_address =
+            system_transaction::transfer(&other_payer, &Pubkey::new_unique(), 1, Hash::default())
+                .message
+                .account_keys[0];
+        bank.transfer(1_000_000_000, &mint_keypair, &other_payer_address)
+            .unwrap();
+        let shared = Pubkey::new_unique();
+        let [tx0, tx1] = [(&mint_keypair, tx0_lamports), (&other_payer, 100_000_000)].map(
+            |(payer, lamports)| {
+                let mut tx = system_transaction::transfer(
+                    payer,
+                    &Pubkey::new_unique(),
+                    lamports,
+                    genesis_config.hash(),
+                );
+                // Insert before the (read-only) program id, so it is write-locked.
+                let program_index = tx.message.account_keys.len().checked_sub(1).unwrap();
+                tx.message.account_keys.insert(program_index, shared);
+                for instruction in &mut tx.message.instructions {
+                    instruction.program_id_index =
+                        instruction.program_id_index.checked_add(1).unwrap();
+                }
+                ReplayTransaction::from(tx)
+            },
+        );
+        (bank, bank_forks, tx0, tx1)
+    }
+
+    #[test]
+    fn test_shadow_replay_failed_blocker_is_stale_with_same_inputs() {
+        agave_logger::setup();
+
+        // tx0 fails (insufficient funds): it is still committed (its fee is charged) and a
+        // failed transaction counts all its write-locked accounts as changed, so tx1's early
+        // result is stale by version although none of tx1's accounts changed.
+        let (bank, _bank_forks, tx0, tx1) = shared_lock_pair(20_000_000_000);
+        let speculation = run_shadow_replay_pair(bank, tx0, tx1);
+        let count = |event| speculation.count(event);
+        assert_eq!(count(speculation::Event::StaleMatch), 1);
+        assert_eq!(count(speculation::Event::StaleSameInputsMatch), 1);
+        assert_eq!(count(speculation::Event::SameInputsMatchBeforeUnblock), 1);
+        for event in [
+            speculation::Event::ValidMatch,
+            speculation::Event::ValidMismatch,
+            speculation::Event::StaleMismatch,
+            speculation::Event::StaleSameInputsMismatch,
+            speculation::Event::InputsUnavailable,
+            speculation::Event::ValidMatchBeforeUnblock,
+        ] {
+            assert_eq!(count(event), 0, "{event:?}");
+        }
     }
 
     #[test]
@@ -4448,6 +4546,13 @@ mod tests {
             speculation::Event::ValidMatch,
             speculation::Event::ValidMismatch,
             speculation::Event::StaleMatch,
+            // The shared payer's balance changed in between: different inputs (this also
+            // fails if a capture were missing or empty on both sides).
+            speculation::Event::InputsUnavailable,
+            speculation::Event::StaleSameInputsMatch,
+            speculation::Event::StaleSameInputsMismatch,
+            speculation::Event::ValidMatchBeforeUnblock,
+            speculation::Event::SameInputsMatchBeforeUnblock,
         ] {
             assert_eq!(speculation.count(event), 0, "{event:?}");
         }
