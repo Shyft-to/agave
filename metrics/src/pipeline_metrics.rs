@@ -468,6 +468,14 @@ pub static SHADOW_REPLAY_ENABLED: LazyLock<prometheus::Gauge> = LazyLock::new(||
 ///   early result was ready before the scheduler released the transaction to
 ///   the handlers. That is shortly after its last blocker committed, and the
 ///   comparison is against that release, not the commit itself.
+///
+/// Commit mode (`AGAVE_SHADOW_REPLAY_COMMIT=1`), instead of a comparison:
+/// - `committed_by_version` / `committed_by_value`: the early result was
+///   committed instead of executing the transaction, proven to have the real
+///   execution's inputs by version, or by value (programs by version only);
+/// - `commit_fallback`: proven committable, but the bank asked for a normal
+///   execution at commit (e.g. the duplicate re-check failed); executed
+///   normally and not compared.
 pub static SHADOW_REPLAY_TOTAL: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
     crate::prometheus_metrics::register_int_counter_vec(
         "agave_shadow_replay_total",
