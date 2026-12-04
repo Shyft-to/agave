@@ -3875,6 +3875,20 @@ impl Bank {
         self.register_tick_for_test(&Hash::default())
     }
 
+    /// `tx` as replay builds it from an entry (`verify_transaction` with `HashOnly`, as in
+    /// `blockstore_processor`'s replay): signatures aren't checked, and implicit read locks are
+    /// loaded only if this bank's features say so (unlike `ReplayTransaction::from`).
+    #[cfg(feature = "dev-context-only-utils")]
+    pub fn replay_transaction_for_tests(
+        &self,
+        tx: Transaction,
+    ) -> Result<RuntimeTransaction<ResolvedTransactionView<bytes::Bytes>>> {
+        let data = wincode::serialize(&VersionedTransaction::from(tx)).unwrap();
+        let view = UnsanitizedTransactionView::try_new_unsanitized(bytes::Bytes::from(data))
+            .map_err(|_| TransactionError::SanitizeFailure)?;
+        self.verify_transaction(view, TransactionVerificationMode::HashOnly)
+    }
+
     pub fn is_complete(&self) -> bool {
         self.tick_height() == self.max_tick_height()
     }
@@ -7073,9 +7087,14 @@ impl InvokeContextCallback for Bank {
 
 impl AccountLoadCallback for Bank {
     fn get_account_shared_data(&self, pubkey: &Pubkey) -> Option<AccountSharedData> {
-        let account = self.get_account(pubkey);
+        // Unified scheduler replay pipeline only: a no-op unless a prefetch was
+        // installed on this thread around the current transaction's execution.
+        let account =
+            crate::transaction_execution::load_account_with_prefetch(self.bank_id, pubkey, || {
+                self.get_account(pubkey)
+            });
         // Shadow replay only: a no-op unless input capture was started on this thread.
-        crate::transaction_execution::record_loaded_input(pubkey, account.as_ref());
+        crate::transaction_execution::record_loaded_input(pubkey, || account.clone());
         account
     }
 }
@@ -7086,9 +7105,19 @@ impl TransactionProcessingCallback for Bank {
         pubkey: &Pubkey,
         load_filter: impl Fn(u64, &Pubkey, usize) -> bool,
     ) -> Option<AccountSharedData> {
-        let account = self.get_account_if(pubkey, load_filter);
-        // Shadow replay only: a no-op unless input capture was started on this thread.
-        crate::transaction_execution::record_loaded_input(pubkey, account.as_ref());
+        // Unified scheduler replay pipeline only: a no-op unless a prefetch was
+        // installed on this thread around the current transaction's execution.
+        let account = crate::transaction_execution::load_account_with_prefetch_if(
+            self.bank_id,
+            pubkey,
+            |account| load_filter(account.lamports(), account.owner(), account.data().len()),
+            || self.get_account_if(pubkey, &load_filter),
+        );
+        // Shadow replay only: a no-op unless input capture was started on this thread. Records
+        // the account's state even if `load_filter` rejected it.
+        crate::transaction_execution::record_loaded_input(pubkey, || {
+            account.clone().or_else(|| self.get_account(pubkey))
+        });
         account
     }
 }
