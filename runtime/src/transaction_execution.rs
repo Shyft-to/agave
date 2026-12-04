@@ -400,6 +400,35 @@ pub fn execute_batch<'a>(
     log_messages_bytes_limit: Option<usize>,
     prioritization_fee_cache: Option<&'a PrioritizationFeeCache>,
 ) -> TransactionResult<()> {
+    execute_batch_deferring_finish(
+        batch,
+        bank,
+        transaction_status_sender.is_some(),
+        timings,
+        log_messages_bytes_limit,
+    )?
+    .send(
+        batch.batch.sanitized_transactions(),
+        bank,
+        transaction_status_sender,
+        replay_vote_sender,
+        replay_vote_send_type,
+        prioritization_fee_cache,
+    );
+    Ok(())
+}
+
+/// `execute_batch` up to and including the block cost-limit check (everything
+/// that changes the bank or can fail), returning the rest to be done later
+/// with `CommittedBatchFinish::send`. `record_transaction_status` must be
+/// whether a `TransactionStatusSender` will be passed to `send`.
+pub fn execute_batch_deferring_finish<'a>(
+    batch: &'a TransactionBatchWithIndexes<impl TransactionWithMeta>,
+    bank: &Arc<Bank>,
+    record_transaction_status: bool,
+    timings: &mut ExecuteTimings,
+    log_messages_bytes_limit: Option<usize>,
+) -> TransactionResult<CommittedBatchFinish<'a>> {
     let TransactionBatchWithIndexes {
         batch,
         transaction_indexes,
@@ -416,23 +445,19 @@ pub fn execute_batch<'a>(
         .bank()
         .load_execute_and_commit_transactions_with_pre_commit_callback(
             batch,
-            ExecutionRecordingConfig::new_single_setting(transaction_status_sender.is_some()),
+            ExecutionRecordingConfig::new_single_setting(record_transaction_status),
             timings,
             log_messages_bytes_limit,
             pre_commit_callback,
         )?;
 
-    finish_committed_batch(
+    check_committed_batch(
         batch,
         bank,
         transaction_indexes,
         commit_results,
         balance_collector,
-        transaction_status_sender,
-        replay_vote_sender,
-        replay_vote_send_type,
         timings,
-        prioritization_fee_cache,
     )
 }
 
@@ -456,6 +481,29 @@ pub fn execute_batch_with_speculative_output<'a>(
     prioritization_fee_cache: Option<&'a PrioritizationFeeCache>,
     output: LoadAndExecuteTransactionsOutput,
 ) -> Option<TransactionResult<()>> {
+    let finish =
+        execute_batch_with_speculative_output_deferring_finish(batch, bank, timings, output)?;
+    Some(finish.map(|finish| {
+        finish.send(
+            batch.batch.sanitized_transactions(),
+            bank,
+            transaction_status_sender,
+            replay_vote_sender,
+            replay_vote_send_type,
+            prioritization_fee_cache,
+        )
+    }))
+}
+
+/// `execute_batch_with_speculative_output` up to and including the block
+/// cost-limit check, as `execute_batch_deferring_finish` is to
+/// `execute_batch`.
+pub fn execute_batch_with_speculative_output_deferring_finish<'a>(
+    batch: &'a TransactionBatchWithIndexes<impl TransactionWithMeta>,
+    bank: &Arc<Bank>,
+    timings: &mut ExecuteTimings,
+    output: LoadAndExecuteTransactionsOutput,
+) -> Option<TransactionResult<CommittedBatchFinish<'a>>> {
     let TransactionBatchWithIndexes {
         batch,
         transaction_indexes,
@@ -472,17 +520,13 @@ pub fn execute_batch_with_speculative_output<'a>(
         pre_commit_callback,
     )?;
     Some(committed.and_then(|(commit_results, balance_collector)| {
-        finish_committed_batch(
+        check_committed_batch(
             batch,
             bank,
             transaction_indexes,
             commit_results,
             balance_collector,
-            transaction_status_sender,
-            replay_vote_sender,
-            replay_vote_send_type,
             timings,
-            prioritization_fee_cache,
         )
     }))
 }
@@ -490,6 +534,10 @@ pub fn execute_batch_with_speculative_output<'a>(
 /// Whether every account in `inputs` still has the captured state, as loaded
 /// by the same function SVM loads accounts with.
 pub fn loaded_inputs_unchanged(bank: &Bank, inputs: &LoadedInputs) -> bool {
+    // With a prefetch installed, loads could return the prefetched (compared) state itself.
+    if PREFETCH.with_borrow(Option::is_some) {
+        return false;
+    }
     inputs
         .iter()
         .all(|(address, captured)| bank.get_account_shared_data(address) == *captured)
@@ -512,21 +560,16 @@ pub fn program_inputs(inputs: &LoadedInputs) -> Vec<Pubkey> {
         .collect()
 }
 
-/// The part of `execute_batch` after the commit, shared with
-/// `execute_batch_with_speculative_output`.
-#[allow(clippy::too_many_arguments)]
-fn finish_committed_batch(
+/// The part of `execute_batch` after the commit that can fail: the block
+/// cost-limit check. Shared with `execute_batch_with_speculative_output`.
+fn check_committed_batch<'a>(
     batch: &TransactionBatch<impl TransactionWithMeta>,
-    bank: &Arc<Bank>,
-    transaction_indexes: Cow<'_, [usize]>,
+    bank: &Bank,
+    transaction_indexes: Cow<'a, [usize]>,
     commit_results: Vec<TransactionCommitResult>,
     balance_collector: Option<BalanceCollector>,
-    transaction_status_sender: Option<&TransactionStatusSender>,
-    replay_vote_sender: Option<&ReplayVoteSender>,
-    replay_vote_send_type: ReplayVoteSendType,
     timings: &mut ExecuteTimings,
-    prioritization_fee_cache: Option<&PrioritizationFeeCache>,
-) -> TransactionResult<()> {
+) -> TransactionResult<CommittedBatchFinish<'a>> {
     let mut check_block_costs_elapsed = Measure::start("check_block_costs");
 
     let tx_costs = get_transaction_costs(bank, &commit_results, batch.sanitized_transactions());
@@ -541,59 +584,234 @@ fn finish_committed_batch(
 
     checked_tx_costs_result?;
 
-    bank_utils::find_and_send_votes(
-        batch.sanitized_transactions(),
-        &commit_results,
-        replay_vote_sender,
-        replay_vote_send_type,
-    );
-
-    if let Some(prioritization_fee_cache) = prioritization_fee_cache {
-        let fee_paying_transactions = commit_results
-            .iter()
-            .zip(batch.sanitized_transactions())
-            .filter_map(|(commit_result, tx)| commit_result.was_fee_paying().then_some(tx));
-        prioritization_fee_cache.update(bank, fee_paying_transactions);
-    }
-    if let Some(transaction_status_sender) = transaction_status_sender {
-        let transactions: Vec<SanitizedTransaction> = batch
-            .sanitized_transactions()
-            .iter()
-            .map(|tx| tx.as_sanitized_transaction().into_owned())
-            .collect();
-
-        // There are two cases where balance_collector could be None:
-        // * Balance recording is disabled. If that were the case, there would
-        //   be no TransactionStatusSender, and we would not be in this branch.
-        // * The batch was aborted in its entirety in SVM. In that case, nothing
-        //   would have been committed.
-        // Therefore this should always be true.
-        debug_assert!(balance_collector.is_some());
-
-        let (balances, token_balances) =
-            compile_collected_balances(balance_collector.unwrap_or_default());
-
-        // The length of costs vector needs to be consistent with all other
-        // vectors that are sent over (such as `transactions`). So, replace the
-        // None elements with Some(0)
-        let tx_costs = tx_costs
+    Ok(CommittedBatchFinish {
+        commit_results,
+        balance_collector,
+        tx_costs: tx_costs
             .into_iter()
-            .map(|tx_cost_option| tx_cost_option.map(|tx_cost| tx_cost.sum()).or(Some(0)))
-            .collect();
+            .map(|tx_cost_option| tx_cost_option.map(|tx_cost| tx_cost.sum()))
+            .collect(),
+        transaction_indexes,
+    })
+}
 
-        transaction_status_sender.send_transaction_status_batch(
-            bank.slot(),
-            bank.bank_id(),
-            transactions,
+/// What remains of `execute_batch` once its batch is committed and passed the
+/// block cost-limit check: forwarding votes, updating the priority-fee cache
+/// and sending the transaction-status batch (see `send`). None of it can fail
+/// or changes the bank.
+pub struct CommittedBatchFinish<'a> {
+    commit_results: Vec<TransactionCommitResult>,
+    balance_collector: Option<BalanceCollector>,
+    /// Each transaction's cost (`None`: not committed).
+    tx_costs: Vec<Option<u64>>,
+    transaction_indexes: Cow<'a, [usize]>,
+}
+
+impl CommittedBatchFinish<'_> {
+    /// Owns everything, so it can outlive its batch.
+    pub fn into_owned(self) -> CommittedBatchFinish<'static> {
+        let Self {
             commit_results,
-            balances,
-            token_balances,
+            balance_collector,
             tx_costs,
-            transaction_indexes.into_owned(),
-        );
+            transaction_indexes,
+        } = self;
+        CommittedBatchFinish {
+            commit_results,
+            balance_collector,
+            tx_costs,
+            transaction_indexes: Cow::Owned(transaction_indexes.into_owned()),
+        }
     }
 
-    Ok(())
+    /// Finishes the batch of `transactions` (the batch's sanitized
+    /// transactions) committed on `bank`. Pass the transaction status sender
+    /// only if `record_transaction_status` was true.
+    pub fn send(
+        self,
+        transactions: &[impl TransactionWithMeta],
+        bank: &Arc<Bank>,
+        transaction_status_sender: Option<&TransactionStatusSender>,
+        replay_vote_sender: Option<&ReplayVoteSender>,
+        replay_vote_send_type: ReplayVoteSendType,
+        prioritization_fee_cache: Option<&PrioritizationFeeCache>,
+    ) {
+        let Self {
+            commit_results,
+            balance_collector,
+            tx_costs,
+            transaction_indexes,
+        } = self;
+
+        bank_utils::find_and_send_votes(
+            transactions,
+            &commit_results,
+            replay_vote_sender,
+            replay_vote_send_type,
+        );
+
+        if let Some(prioritization_fee_cache) = prioritization_fee_cache {
+            let fee_paying_transactions = commit_results
+                .iter()
+                .zip(transactions)
+                .filter_map(|(commit_result, tx)| commit_result.was_fee_paying().then_some(tx));
+            prioritization_fee_cache.update(bank, fee_paying_transactions);
+        }
+        if let Some(transaction_status_sender) = transaction_status_sender {
+            let transactions: Vec<SanitizedTransaction> = transactions
+                .iter()
+                .map(|tx| tx.as_sanitized_transaction().into_owned())
+                .collect();
+
+            // There are two cases where balance_collector could be None:
+            // * Balance recording is disabled. If that were the case, there would
+            //   be no TransactionStatusSender, and we would not be in this branch.
+            // * The batch was aborted in its entirety in SVM. In that case, nothing
+            //   would have been committed.
+            // Therefore this should always be true.
+            debug_assert!(balance_collector.is_some());
+
+            let (balances, token_balances) =
+                compile_collected_balances(balance_collector.unwrap_or_default());
+
+            // The length of costs vector needs to be consistent with all other
+            // vectors that are sent over (such as `transactions`). So, replace the
+            // None elements with Some(0)
+            let tx_costs = tx_costs
+                .into_iter()
+                .map(|tx_cost| tx_cost.or(Some(0)))
+                .collect();
+
+            transaction_status_sender.send_transaction_status_batch(
+                bank.slot(),
+                bank.bank_id(),
+                transactions,
+                commit_results,
+                balances,
+                token_balances,
+                tx_costs,
+                transaction_indexes.into_owned(),
+            );
+        }
+    }
+}
+
+/// Accounts a real execution may take from its early run instead of loading
+/// them from accounts-db (see `install_prefetched_accounts`). Same shape as
+/// `LoadedInputs`: sorted by address, `None` for an account that did not exist.
+pub type PrefetchedAccounts = LoadedInputs;
+
+/// How the accounts of an installed prefetch were used.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PrefetchCounts {
+    /// Served from the prefetch.
+    pub hits: u64,
+    /// Verify mode: also loaded from accounts-db, and equal.
+    pub verified: u64,
+    /// Verify mode: also loaded from accounts-db, and different (the
+    /// accounts-db state was used).
+    pub mismatches: u64,
+}
+
+struct Prefetch {
+    /// The bank the accounts were proven for; other banks never see them.
+    bank_id: BankId,
+    accounts: PrefetchedAccounts,
+    verify: bool,
+    counts: PrefetchCounts,
+}
+
+thread_local! {
+    /// The prefetch installed on this thread, if any.
+    static PREFETCH: RefCell<Option<Prefetch>> = const { RefCell::new(None) };
+}
+
+/// Makes `TransactionProcessingCallback::get_account_shared_data` of the bank
+/// `bank_id` return `accounts` (sorted by address) on this thread instead of
+/// loading them, until the returned guard is dropped or finished. With
+/// `verify`, every such load still reads accounts-db and returns that state,
+/// and only counts whether the prefetched one equals it.
+///
+/// The CALLER must have proven that each of `accounts` has exactly that state
+/// in the bank for as long as the guard lives (the unified scheduler does it
+/// with shadow replay's account versions while the transaction holds its
+/// locks), and must not install it around anything but that transaction's
+/// execution.
+pub fn install_prefetched_accounts(
+    bank_id: BankId,
+    accounts: PrefetchedAccounts,
+    verify: bool,
+) -> PrefetchGuard {
+    debug_assert!(accounts.is_sorted_by_key(|(address, _)| *address));
+    PREFETCH.set(Some(Prefetch {
+        bank_id,
+        accounts,
+        verify,
+        counts: PrefetchCounts::default(),
+    }));
+    PrefetchGuard(())
+}
+
+/// Uninstalls the prefetch when dropped (also on panic).
+#[must_use]
+pub struct PrefetchGuard(());
+
+impl PrefetchGuard {
+    /// Uninstalls the prefetch and returns how it was used.
+    pub fn finish(self) -> PrefetchCounts {
+        PREFETCH
+            .take()
+            .map(|prefetch| prefetch.counts)
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for PrefetchGuard {
+    fn drop(&mut self) {
+        drop(PREFETCH.take());
+    }
+}
+
+/// Loads `address` from the bank `bank_id`: from the prefetch installed on this
+/// thread for that bank if it holds the address (see
+/// `install_prefetched_accounts`), else with `load`.
+pub(crate) fn load_account_with_prefetch(
+    bank_id: BankId,
+    address: &Pubkey,
+    load: impl FnOnce() -> Option<AccountSharedData>,
+) -> Option<AccountSharedData> {
+    let prefetched = PREFETCH.with_borrow(|prefetch| {
+        let prefetch = prefetch
+            .as_ref()
+            .filter(|prefetch| prefetch.bank_id == bank_id)?;
+        let index = prefetch
+            .accounts
+            .binary_search_by_key(address, |(address, _)| *address)
+            .ok()?;
+        Some((prefetch.accounts[index].1.clone(), prefetch.verify))
+    });
+    let Some((prefetched, verify)) = prefetched else {
+        return load();
+    };
+    let (account, verified) = if verify {
+        let loaded = load();
+        let verified = loaded == prefetched;
+        (loaded, Some(verified))
+    } else {
+        (prefetched, None)
+    };
+    PREFETCH.with_borrow_mut(|prefetch| {
+        if let Some(prefetch) = prefetch {
+            let counts = &mut prefetch.counts;
+            let count = match verified {
+                None => &mut counts.hits,
+                Some(true) => &mut counts.verified,
+                Some(false) => &mut counts.mismatches,
+            };
+            *count = count.saturating_add(1);
+        }
+    });
+    account
 }
 
 fn check_block_cost_limits<Tx: TransactionWithMeta>(
@@ -1422,6 +1640,108 @@ mod tests {
         assert_eq!(bank.transaction_count(), 1);
     }
 
+    #[test]
+    fn test_commit_speculative_nonce_transaction() {
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(100 * LAMPORTS_PER_SOL);
+        let nonce_keypair = Keypair::new();
+        let recipients = [Pubkey::new_unique(), Pubkey::new_unique()];
+        // A bank one slot after a nonce account (authority: the mint) was created, and the
+        // nonce value transactions must use.
+        let setup = || {
+            let (root, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+            let create = Transaction::new_signed_with_payer(
+                &system_instruction::create_nonce_account(
+                    &mint_keypair.pubkey(),
+                    &nonce_keypair.pubkey(),
+                    &mint_keypair.pubkey(),
+                    LAMPORTS_PER_SOL,
+                ),
+                Some(&mint_keypair.pubkey()),
+                &[&mint_keypair, &nonce_keypair],
+                root.last_blockhash(),
+            );
+            assert_eq!(root.process_transaction(&create), Ok(()));
+            let nonce_hash =
+                *solana_nonce::state::DurableNonce::from_blockhash(&root.last_blockhash())
+                    .as_hash();
+            // The nonce can only be advanced once the blockhash moved on. Fixed tick hashes (not
+            // `fill_bank_with_ticks_for_tests`, which uses unique ones) keep every setup's bank
+            // hash identical, so frozen hashes can be compared across setups.
+            while !root.is_complete() {
+                root.register_tick_for_test(&Hash::new_from_array([1; 32]));
+            }
+            let bank =
+                Bank::new_from_parent_with_bank_forks(&bank_forks, root, SlotLeader::default(), 1);
+            let nonce_account = bank.get_account(&nonce_keypair.pubkey()).unwrap();
+            assert!(
+                solana_nonce_account::verify_nonce_account(&nonce_account, &nonce_hash).is_some()
+            );
+            (bank, bank_forks, nonce_hash)
+        };
+        let nonced = |recipient: &Pubkey, nonce_hash: Hash| {
+            RuntimeTransaction::from_transaction_for_tests(system_transaction::nonced_transfer(
+                &mint_keypair,
+                recipient,
+                LAMPORTS_PER_SOL,
+                &nonce_keypair.pubkey(),
+                &mint_keypair,
+                nonce_hash,
+            ))
+        };
+        let commit = |bank: &Arc<Bank>, tx: &RuntimeTransaction<SanitizedTransaction>, output| {
+            execute_batch_with_speculative_output(
+                &TransactionBatchWithIndexes {
+                    batch: unlocked_batch(bank, tx),
+                    transaction_indexes: vec![],
+                },
+                bank,
+                None,
+                None,
+                ReplayVoteSendType::VerifiedExecuted,
+                &mut ExecuteTimings::default(),
+                None,
+                output,
+            )
+        };
+
+        // Committing the early output of a nonced transfer equals executing it.
+        let frozen_hash = |commit_speculative: bool| {
+            let (bank, _bank_forks, nonce_hash) = setup();
+            let tx = nonced(&recipients[0], nonce_hash);
+            if commit_speculative {
+                let output = speculate(&bank, &tx);
+                assert_eq!(commit(&bank, &tx, output), Some(Ok(())));
+            } else {
+                assert_eq!(commit_and_capture(&bank, &tx).len(), 1);
+            }
+            assert_eq!(bank.get_balance(&recipients[0]), LAMPORTS_PER_SOL);
+            bank.freeze();
+            bank.hash()
+        };
+        // Guard: the setup is deterministic, so two normal executions agree.
+        assert_eq!(frozen_hash(false), frozen_hash(false));
+        assert_eq!(frozen_hash(true), frozen_hash(false));
+
+        // Another transaction advanced the nonce after the early execution: the inputs changed,
+        // and the bank's re-check refuses the commit too.
+        let (bank, _bank_forks, nonce_hash) = setup();
+        let tx = nonced(&recipients[0], nonce_hash);
+        start_loaded_inputs_capture();
+        let output = speculate(&bank, &tx);
+        let inputs = take_loaded_inputs().unwrap();
+        assert_eq!(output.processing_results[0].flattened_result(), Ok(()));
+        let advancing = nonced(&recipients[1], nonce_hash);
+        let committed = commit_and_capture(&bank, &advancing);
+        assert_eq!(committed[0].effects.as_ref().unwrap().status, Ok(()));
+        assert!(!loaded_inputs_unchanged(&bank, &inputs));
+        assert_eq!(commit(&bank, &tx, output), None);
+        assert_eq!(bank.get_balance(&recipients[0]), 0);
+    }
+
     /// The hazard the program rule guards against: an upgrade changes what a program does
     /// without changing the program account, so the invoking transaction's captured inputs
     /// still match by value. Only the program's version (bumped by the upgrade) tells.
@@ -2027,5 +2347,208 @@ mod tests {
             commit_results,
             vec![Err(TransactionError::AlreadyProcessed)]
         );
+    }
+
+    /// Deferring the finish and sending it later is `execute_batch`: same bank
+    /// hash and status batch; nothing is sent before `send`.
+    #[test_matrix([true, false])]
+    fn test_execute_batch_deferring_finish(succeed: bool) {
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10 * LAMPORTS_PER_SOL);
+        let recipient = Pubkey::new_unique();
+        let lamports = if succeed {
+            LAMPORTS_PER_SOL
+        } else {
+            100 * LAMPORTS_PER_SOL
+        };
+        let run = |deferred: bool| {
+            let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+            let tx = RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
+                &mint_keypair,
+                &recipient,
+                lamports,
+                bank.last_blockhash(),
+            ));
+            let (sender, receiver) = crossbeam_channel::unbounded();
+            let status_sender = TransactionStatusSender {
+                sender,
+                dependency_tracker: None,
+            };
+            let batch = TransactionBatchWithIndexes {
+                batch: unlocked_batch(&bank, &tx),
+                transaction_indexes: vec![7],
+            };
+            if deferred {
+                let finish = execute_batch_deferring_finish(
+                    &batch,
+                    &bank,
+                    true,
+                    &mut ExecuteTimings::default(),
+                    None,
+                )
+                .unwrap()
+                .into_owned();
+                // Committed, nothing sent yet.
+                assert_eq!(bank.transaction_count(), 1);
+                assert!(receiver.try_recv().is_err());
+                drop(batch);
+                finish.send(
+                    slice::from_ref(&tx),
+                    &bank,
+                    Some(&status_sender),
+                    None,
+                    ReplayVoteSendType::VerifiedExecuted,
+                    None,
+                );
+            } else {
+                assert_eq!(
+                    execute_batch(
+                        &batch,
+                        &bank,
+                        Some(&status_sender),
+                        None,
+                        ReplayVoteSendType::VerifiedExecuted,
+                        &mut ExecuteTimings::default(),
+                        None,
+                        None,
+                    ),
+                    Ok(())
+                );
+            }
+            let TransactionStatusMessage::Batch((status, _)) = receiver.try_recv().unwrap() else {
+                panic!("expected a status batch");
+            };
+            assert!(receiver.try_recv().is_err());
+            let status = format!(
+                "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+                status.slot,
+                status.transactions,
+                status.commit_results,
+                status.balances,
+                status.token_balances,
+                status.costs,
+                status.transaction_indexes,
+                status.bank_id,
+            );
+            bank.freeze();
+            (bank.hash(), status)
+        };
+        assert_eq!(run(true), run(false));
+    }
+
+    /// The block cost-limit check stays in the fallible part: its error is
+    /// returned, and nothing is left to send.
+    #[test]
+    fn test_execute_batch_deferring_finish_cost_limit() {
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10 * LAMPORTS_PER_SOL);
+        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        bank.write_cost_tracker()
+            .unwrap()
+            .set_limits(CostTrackerLimits::new(u64::MAX, 1, u64::MAX));
+        let tx = RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
+            &mint_keypair,
+            &Pubkey::new_unique(),
+            LAMPORTS_PER_SOL,
+            bank.last_blockhash(),
+        ));
+        let batch = TransactionBatchWithIndexes {
+            batch: unlocked_batch(&bank, &tx),
+            transaction_indexes: vec![],
+        };
+        let result = execute_batch_deferring_finish(
+            &batch,
+            &bank,
+            false,
+            &mut ExecuteTimings::default(),
+            None,
+        );
+        assert_eq!(
+            result.err(),
+            Some(TransactionError::WouldExceedMaxBlockCostLimit)
+        );
+    }
+
+    #[test]
+    fn test_prefetched_accounts() {
+        use solana_svm_callback::TransactionProcessingCallback;
+
+        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(10 * LAMPORTS_PER_SOL);
+        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let load = |address: &Pubkey| bank.get_account_shared_data(address);
+        let stored = Pubkey::new_unique();
+        bank.store_account(
+            &stored,
+            &AccountSharedData::new(LAMPORTS_PER_SOL, 0, &Pubkey::default()),
+        );
+        let in_db = load(&stored);
+        assert!(in_db.is_some());
+        let planted = Some(AccountSharedData::new(
+            2 * LAMPORTS_PER_SOL,
+            0,
+            &Pubkey::default(),
+        ));
+        let missing = Pubkey::new_unique();
+        let mut prefetched = vec![(stored, planted.clone()), (missing, None)];
+        prefetched.sort_by_key(|(address, _)| *address);
+        let other = Pubkey::new_unique();
+        bank.store_account(
+            &other,
+            &AccountSharedData::new(LAMPORTS_PER_SOL, 0, &Pubkey::default()),
+        );
+        let other_in_db = load(&other);
+
+        // Served as given: the caller's proof is what makes it right.
+        let guard = install_prefetched_accounts(bank.bank_id(), prefetched.clone(), false);
+        assert_eq!(load(&stored), planted);
+        assert_eq!(load(&missing), None);
+        // Not prefetched: from accounts-db, not counted.
+        assert_eq!(load(&other), other_in_db);
+        // Commit by value never compares against a prefetch.
+        assert!(!loaded_inputs_unchanged(
+            &bank,
+            &vec![(other, other_in_db.clone())]
+        ));
+        assert_eq!(
+            guard.finish(),
+            PrefetchCounts {
+                hits: 2,
+                verified: 0,
+                mismatches: 0
+            }
+        );
+        assert_eq!(load(&stored), in_db);
+        assert!(loaded_inputs_unchanged(&bank, &vec![(other, other_in_db)]));
+
+        // Only for the bank it was installed for.
+        let guard = install_prefetched_accounts(bank.bank_id() + 1, prefetched.clone(), false);
+        assert_eq!(load(&stored), in_db);
+        assert_eq!(guard.finish(), PrefetchCounts::default());
+
+        // Verify mode: accounts-db's state is used, and differences counted.
+        let guard = install_prefetched_accounts(bank.bank_id(), prefetched, true);
+        assert_eq!(load(&stored), in_db);
+        assert_eq!(load(&missing), None);
+        assert_eq!(
+            guard.finish(),
+            PrefetchCounts {
+                hits: 0,
+                verified: 1,
+                mismatches: 1
+            }
+        );
+
+        // Dropping the guard uninstalls too.
+        {
+            let _guard =
+                install_prefetched_accounts(bank.bank_id(), vec![(stored, planted)], false);
+        }
+        assert_eq!(load(&stored), in_db);
     }
 }

@@ -28,7 +28,9 @@ use {
     scopeguard::defer,
     solana_clock::Slot,
     solana_metrics::pipeline_metrics::{
-        REPLAY_TASK_DURATION_CHILDREN, REPLAY_TASK_PARTS, SHADOW_REPLAY_ENABLED,
+        REPLAY_DEFERRED_FINISH_US, REPLAY_DEFERRED_FINISH_WAIT_US, REPLAY_PIPELINE_ENABLED,
+        REPLAY_PREFETCH_ACCOUNTS_TOTAL, REPLAY_TASK_DURATION_CHILDREN, REPLAY_TASK_PARTS,
+        SHADOW_REPLAY_ENABLED,
     },
     solana_pubkey::Pubkey,
     solana_runtime::{
@@ -39,9 +41,11 @@ use {
         },
         prioritization_fee_cache::PrioritizationFeeCache,
         transaction_execution::{
-            TransactionBatchWithIndexes, TransactionStatusSender,
-            enable_committed_accounts_capture, execute_batch,
-            execute_batch_with_speculative_output, take_committed_accounts,
+            CommittedBatchFinish, PrefetchCounts, TransactionBatchWithIndexes,
+            TransactionStatusSender, enable_committed_accounts_capture, execute_batch,
+            execute_batch_deferring_finish, execute_batch_with_speculative_output,
+            execute_batch_with_speculative_output_deferring_finish, install_prefetched_accounts,
+            take_committed_accounts,
         },
         vote_sender_types::{ReplayVoteSendType, ReplayVoteSender},
     },
@@ -91,6 +95,7 @@ enum CheckPoint<'a> {
     Speculated(OrderedTaskId),
     SpeculationAcked(OrderedTaskId),
     SpeculationDrained(OrderedTaskId),
+    BeforeDeferredFinish(OrderedTaskId),
     SessionEnding,
     SessionFinished(Slot),
     SchedulerThreadAborted,
@@ -151,7 +156,134 @@ pub struct SchedulerPool<S: SpawnableScheduler<TH>, TH: TaskHandler> {
     // speculation threads per scheduler. Unset (the default) means shadow
     // replay is off.
     shadow_replay: OnceLock<ShadowReplayConfig>,
+    // Replay pipeline (`AGAVE_REPLAY_PIPELINE=1`): unset (the default) means off.
+    replay_pipeline: OnceLock<ReplayPipelineConfig>,
     _phantom: PhantomData<TH>,
+}
+
+/// Environment variable enabling the replay pipeline changes (value `1`), read
+/// when the scheduler pool is created:
+/// - deferred finish: a handler hands a task back (releasing its account
+///   locks) right after its commit and block cost-limit check, then forwards
+///   its votes, updates the priority-fee cache and sends its transaction-status
+///   batch. A session's result is only sent once all of its deferred finishes
+///   are done. Status and Geyser notifications of conflicting transactions can
+///   arrive out of block order (each carries its index);
+/// - prefetch, with shadow replay on: a real execution takes the accounts its
+///   early run proved unchanged from it (see `speculation::prefetch_set`).
+#[cfg_attr(test, allow(dead_code))]
+const REPLAY_PIPELINE_ENV: &str = "AGAVE_REPLAY_PIPELINE";
+/// With `AGAVE_REPLAY_PIPELINE=1`: every prefetched account is still loaded
+/// from accounts-db, which is used, and compared (value `1`).
+#[cfg_attr(test, allow(dead_code))]
+const REPLAY_PIPELINE_VERIFY_ENV: &str = "AGAVE_REPLAY_PIPELINE_VERIFY";
+
+#[cfg_attr(test, allow(dead_code))]
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| value.trim() == "1")
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ReplayPipelineConfig {
+    /// Verify every prefetched account against accounts-db.
+    verify: bool,
+    /// Tests only: every deferred finish panics.
+    #[cfg(test)]
+    panic_in_deferred_finish: bool,
+}
+
+/// Replay pipeline: a committed task's finish (`CommittedBatchFinish`), left by
+/// `DefaultTaskHandler` (or the commit of an early result) for the handler loop
+/// to run once the task is handed back.
+struct DeferredFinish {
+    task: Task,
+    bank: Arc<solana_runtime::bank::Bank>,
+    finish: CommittedBatchFinish<'static>,
+}
+
+thread_local! {
+    static DEFERRED_FINISH: std::cell::RefCell<Option<DeferredFinish>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+impl DeferredFinish {
+    fn stash(self) {
+        let previous = DEFERRED_FINISH.replace(Some(self));
+        debug_assert!(previous.is_none(), "a deferred finish was never run");
+    }
+
+    fn take() -> Option<Self> {
+        DEFERRED_FINISH.take()
+    }
+
+    fn run(self, handler_context: &HandlerContext) {
+        let Self { task, bank, finish } = self;
+        finish.send(
+            std::slice::from_ref(task.transaction()),
+            &bank,
+            handler_context.transaction_status_sender.as_ref(),
+            handler_context.replay_vote_sender.as_ref(),
+            ReplayVoteSendType::Executed {
+                replay_bank_id: bank.bank_id(),
+                replay_slot: bank.slot(),
+            },
+            handler_context.prioritization_fee_cache.as_deref(),
+        );
+    }
+}
+
+/// Replay pipeline: one scheduler's deferred finishes still running (their
+/// tasks already handed back), and whether one of them panicked.
+#[derive(Debug, Default)]
+struct DeferredFinishes {
+    running: std::sync::atomic::AtomicUsize,
+    panicked: std::sync::atomic::AtomicBool,
+}
+
+impl DeferredFinishes {
+    /// Handler thread, BEFORE handing back the task whose finish it defers.
+    fn begin(&self) -> RunningDeferredFinish<'_> {
+        self.running
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        RunningDeferredFinish(self)
+    }
+
+    /// Scheduler thread, before sending a session's result (all of the
+    /// session's tasks are handed back): waits until none of their deferred
+    /// finishes is running, so their votes, priority-fee updates and status
+    /// batches are all sent before the bank can be frozen. Returns whether one
+    /// panicked: the scheduler must then abort, as for a handler panic.
+    fn wait(&self) -> bool {
+        if self.running.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            let start = Instant::now();
+            while self.running.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                std::hint::spin_loop();
+                thread::yield_now();
+            }
+            REPLAY_DEFERRED_FINISH_WAIT_US.observe(start.elapsed().as_micros() as f64);
+        }
+        self.panicked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// A deferred finish counted as running until dropped (also on panic).
+struct RunningDeferredFinish<'a>(&'a DeferredFinishes);
+
+impl RunningDeferredFinish<'_> {
+    /// Marks the finish as panicked, before it stops counting as running.
+    fn panicked(self) {
+        self.0
+            .panicked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for RunningDeferredFinish<'_> {
+    fn drop(&mut self) {
+        self.0
+            .running
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 // Drop this before jemalloc's thread-local destructor runs. That flushes and disables the
@@ -183,6 +315,9 @@ pub struct HandlerContext {
     transaction_status_sender: Option<TransactionStatusSender>,
     replay_vote_sender: Option<ReplayVoteSender>,
     prioritization_fee_cache: Option<Arc<PrioritizationFeeCache>>,
+    /// Replay pipeline: `DefaultTaskHandler` leaves the commit's finish to the
+    /// handler loop, which runs it after handing the task back.
+    defer_finish: bool,
 }
 
 impl HandlerContext {
@@ -220,6 +355,7 @@ impl CommonHandlerContext {
             transaction_status_sender,
             replay_vote_sender,
             prioritization_fee_cache,
+            defer_finish: false,
         }
     }
 }
@@ -478,7 +614,29 @@ where
             cleaner_thread,
             conflict_analyzer: ConflictAnalyzer::spawn(),
             shadow_replay: OnceLock::new(),
+            replay_pipeline: OnceLock::new(),
             _phantom: PhantomData,
+        });
+
+        // Tests never read the environment; they enable the replay pipeline explicitly.
+        #[cfg(not(test))]
+        if env_flag(REPLAY_PIPELINE_ENV) {
+            let verify = env_flag(REPLAY_PIPELINE_VERIFY_ENV);
+            warn!(
+                "replay pipeline enabled ({REPLAY_PIPELINE_ENV}=1): transactions hand their \
+                 account locks back before forwarding votes, updating the priority-fee cache and \
+                 sending their status; with shadow replay, real executions take accounts proven \
+                 unchanged from their early run (verified against accounts-db: {verify}, \
+                 {REPLAY_PIPELINE_VERIFY_ENV})"
+            );
+            let _ = scheduler_pool
+                .replay_pipeline
+                .set(ReplayPipelineConfig { verify });
+        }
+        REPLAY_PIPELINE_ENABLED.set(if scheduler_pool.replay_pipeline.get().is_some() {
+            1.0
+        } else {
+            0.0
         });
 
         // Tests never read the environment; they enable shadow replay explicitly.
@@ -594,9 +752,12 @@ where
 
         let thread_count = thread_count.unwrap_or(Self::default_handler_count());
         assert!(thread_count >= 1);
-        self.common_handler_context
+        let mut handler_context = self
+            .common_handler_context
             .clone()
-            .into_handler_context(thread_count)
+            .into_handler_context(thread_count);
+        handler_context.defer_finish = self.replay_pipeline.get().is_some();
+        handler_context
     }
 
     pub fn default_handler_count() -> usize {
@@ -727,19 +888,38 @@ impl TaskHandler for DefaultTaskHandler {
             transaction_indexes,
         };
 
-        *result = execute_batch(
-            &batch_with_indexes,
-            bank,
-            handler_context.transaction_status_sender.as_ref(),
-            handler_context.replay_vote_sender.as_ref(),
-            ReplayVoteSendType::Executed {
-                replay_bank_id: bank.bank_id(),
-                replay_slot: bank.slot(),
-            },
-            timings,
-            handler_context.log_messages_bytes_limit,
-            handler_context.prioritization_fee_cache.as_deref(),
-        );
+        *result = if handler_context.defer_finish {
+            // Replay pipeline: the handler loop sends the rest after handing the task back.
+            execute_batch_deferring_finish(
+                &batch_with_indexes,
+                bank,
+                handler_context.transaction_status_sender.is_some(),
+                timings,
+                handler_context.log_messages_bytes_limit,
+            )
+            .map(|finish| {
+                DeferredFinish {
+                    task: task.clone(),
+                    bank: bank.clone(),
+                    finish: finish.into_owned(),
+                }
+                .stash()
+            })
+        } else {
+            execute_batch(
+                &batch_with_indexes,
+                bank,
+                handler_context.transaction_status_sender.as_ref(),
+                handler_context.replay_vote_sender.as_ref(),
+                ReplayVoteSendType::Executed {
+                    replay_bank_id: bank.bank_id(),
+                    replay_slot: bank.slot(),
+                },
+                timings,
+                handler_context.log_messages_bytes_limit,
+                handler_context.prioritization_fee_cache.as_deref(),
+            )
+        };
         sleepless_testing::at(CheckPoint::TaskHandled(task_id));
     }
 }
@@ -1265,19 +1445,40 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
             transaction_indexes: vec![task_id.try_into().unwrap()],
         };
         let (result, timings) = &mut executed_task.result_with_timings;
-        let Some(committed) = execute_batch_with_speculative_output(
-            &batch_with_indexes,
-            bank,
-            handler_context.transaction_status_sender.as_ref(),
-            handler_context.replay_vote_sender.as_ref(),
-            ReplayVoteSendType::Executed {
-                replay_bank_id: bank.bank_id(),
-                replay_slot: bank.slot(),
-            },
-            timings,
-            handler_context.prioritization_fee_cache.as_deref(),
-            output,
-        ) else {
+        let committed = if handler_context.defer_finish {
+            // Replay pipeline: as in `DefaultTaskHandler::handle`.
+            execute_batch_with_speculative_output_deferring_finish(
+                &batch_with_indexes,
+                bank,
+                timings,
+                output,
+            )
+            .map(|committed| {
+                committed.map(|finish| {
+                    DeferredFinish {
+                        task: executed_task.task.clone(),
+                        bank: bank.clone(),
+                        finish: finish.into_owned(),
+                    }
+                    .stash()
+                })
+            })
+        } else {
+            execute_batch_with_speculative_output(
+                &batch_with_indexes,
+                bank,
+                handler_context.transaction_status_sender.as_ref(),
+                handler_context.replay_vote_sender.as_ref(),
+                ReplayVoteSendType::Executed {
+                    replay_bank_id: bank.bank_id(),
+                    replay_slot: bank.slot(),
+                },
+                timings,
+                handler_context.prioritization_fee_cache.as_deref(),
+                output,
+            )
+        };
+        let Some(committed) = committed else {
             return false;
         };
         *result = committed;
@@ -1376,6 +1577,9 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
     ) {
         let mut current_slot = context.slot();
         let (mut is_finished, mut session_ending) = (false, false);
+        // Replay pipeline: `None` unless enabled for the pool.
+        let replay_pipeline = self.pool.replay_pipeline.get().copied();
+        let deferred_finishes = Arc::new(DeferredFinishes::default());
 
         // Shadow replay (see `speculation`): `None`s unless enabled for the pool.
         let (mut scheduler_speculation, handler_speculation, speculator) =
@@ -1391,6 +1595,7 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                         context.bank(),
                         config.max_idle_sleep,
                         commit,
+                        replay_pipeline.is_some(),
                     );
                     self.speculation = Some(shared);
                     (
@@ -1501,6 +1706,7 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
         let scheduler_main_loop = {
             let handler_context = handler_context.clone_for_scheduler_thread();
             let session_result_sender = self.session_result_sender.clone();
+            let deferred_finishes = deferred_finishes.clone();
             // Taking new_task_receiver here is important to ensure there's a single receiver. In
             // this way, the replay stage will get .send() failures reliably, after this scheduler
             // thread died along with the single receiver.
@@ -1677,6 +1883,11 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                     if let Some(speculation) = scheduler_speculation.as_mut() {
                         speculation.wait_for_outstanding();
                     }
+                    // Replay pipeline: nor while a deferred finish of its tasks is running. One
+                    // that panicked aborts the scheduler, as a panicking handler does.
+                    if deferred_finishes.wait() {
+                        break 'nonaborted_main_loop;
+                    }
                     sleepless_testing::at(CheckPoint::SessionFinished(current_slot));
                     // Finalize the current session after asserting it's explicitly requested so.
                     // Send result first because this is blocking the replay code-path.
@@ -1775,6 +1986,8 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                 if let Some(speculation) = scheduler_speculation.as_mut() {
                     speculation.wait_for_outstanding();
                 }
+                // Replay pipeline: nor any deferred finish (they never wait for this thread).
+                let _ = deferred_finishes.wait();
                 session_result_sender
                     .send(result_with_timings)
                     .expect("always outlived receiver");
@@ -1795,6 +2008,7 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
             let conflict_analyzer = conflict_analyzer.clone();
             let handler_speculation = handler_speculation.clone();
             let handler_context = handler_context.clone();
+            let deferred_finishes = deferred_finishes.clone();
             let mut runnable_task_receiver = runnable_task_receiver.clone();
             let finished_blocked_task_sender = finished_blocked_task_sender.clone();
             let finished_idle_task_sender = finished_idle_task_sender.clone();
@@ -1839,6 +2053,10 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                 // thread then dies before handling any task, and the scheduler thread panics once
                 // all handler receivers are gone.
                 LazyLock::force(&REPLAY_TASK_DURATION_CHILDREN);
+                // Replay pipeline: also observed after the task is handed back, where a
+                // registration panic would report an already-finished task as panicked.
+                LazyLock::force(&REPLAY_DEFERRED_FINISH_US);
+                LazyLock::force(&REPLAY_PREFETCH_ACCOUNTS_TOTAL);
                 // Metrics only: lets the conflict analyzer see which accounts each task's commit
                 // stored (see `take_committed_accounts` below).
                 if conflict_analyzer.is_enabled() {
@@ -1849,7 +2067,6 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                 if let Some(speculation) = &handler_speculation {
                     speculation.enable_capture();
                 }
-
                 loop {
                     let (task, sender, queue) = select_biased! {
                         recv(runnable_task_receiver.for_select()) -> message => {
@@ -1913,12 +2130,29 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                                 output,
                             )
                         });
+                    let mut prefetch_counts = PrefetchCounts::default();
                     if committed_early != Some(true) {
+                        // Replay pipeline: the accounts proven unchanged since the early run are
+                        // taken from it, for this execution only.
+                        let prefetch = speculated
+                            .as_mut()
+                            .and_then(|speculated| speculated.take_prefetch())
+                            .zip(replay_pipeline)
+                            .map(|(accounts, config)| {
+                                install_prefetched_accounts(
+                                    runnable_task_receiver.context().bank().bank_id(),
+                                    accounts,
+                                    config.verify,
+                                )
+                            });
                         Self::execute_task_with_handler(
                             runnable_task_receiver.context(),
                             &mut task,
                             &handler_context,
                         );
+                        if let Some(prefetch) = prefetch {
+                            prefetch_counts = prefetch.finish();
+                        }
                     }
                     // Shadow replay: bump the versions of what the commit changed BEFORE the
                     // task is reported finished (which lets conflicting tasks run).
@@ -1935,9 +2169,40 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                     let task_key = conflict_analyzer
                         .is_enabled()
                         .then(|| TaskKey::of(&task.task));
+                    // Replay pipeline: counted as running BEFORE the task is handed back, so
+                    // the session can't end without it.
+                    let deferred = DeferredFinish::take()
+                        .map(|deferred| (deferred, deferred_finishes.begin()));
+                    let task_id = task.task.task_id();
                     if sender.send(Ok(task)).is_err() {
                         warn!("handler_thread: scheduler thread aborted...");
                         break;
+                    }
+                    if let Some((deferred, running)) = deferred {
+                        sleepless_testing::at(CheckPoint::BeforeDeferredFinish(task_id));
+                        let start = Instant::now();
+                        let finished =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                #[cfg(test)]
+                                assert!(
+                                    !replay_pipeline
+                                        .is_some_and(|config| config.panic_in_deferred_finish),
+                                    "deferred finish panic for tests"
+                                );
+                                deferred.run(&handler_context);
+                            }));
+                        REPLAY_DEFERRED_FINISH_US.observe(start.elapsed().as_micros() as f64);
+                        if let Err(panic) = finished {
+                            // Seen by the scheduler thread once this stops counting as running.
+                            running.panicked();
+                            std::panic::resume_unwind(panic);
+                        }
+                        drop(running);
+                    }
+                    if prefetch_counts != PrefetchCounts::default()
+                        && let Some(speculation) = &handler_speculation
+                    {
+                        speculation.record_prefetch(prefetch_counts);
                     }
                     // Still inside the `defer!` scope above: keep these infallible (atomic
                     // histogram updates and a non-blocking try_send), or a panic here would
@@ -2333,7 +2598,9 @@ mod tests {
             installed_scheduler_pool::{
                 BankWithScheduler, InstalledSchedulerPoolArc, SchedulingContext,
             },
+            transaction_execution::TransactionStatusMessage,
         },
+        solana_runtime_transaction::transaction_meta::TransactionMeta as _,
         solana_svm_timings::ExecuteTimingType,
         solana_system_transaction as system_transaction,
         solana_transaction_error::TransactionError,
@@ -4068,6 +4335,7 @@ mod tests {
             transaction_status_sender: None,
             replay_vote_sender: None,
             prioritization_fee_cache: None,
+            defer_finish: false,
         };
 
         let task = SchedulingStateMachine::create_task(ReplayTransaction::from(tx), 0, &mut |_| {
@@ -4321,10 +4589,30 @@ mod tests {
         threads: usize,
         commit: bool,
     ) -> Arc<SchedulerPool<PooledScheduler<TH>, TH>> {
+        new_shadow_replay_pool_with_status(handler_count, threads, commit, None)
+    }
+
+    /// A transaction status sender and a log limit, as an RPC node's replay sets them.
+    type StatusConfig = Option<(TransactionStatusSender, Option<usize>)>;
+
+    fn split_status(status: StatusConfig) -> (Option<TransactionStatusSender>, Option<usize>) {
+        match status {
+            Some((sender, log_messages_bytes_limit)) => (Some(sender), log_messages_bytes_limit),
+            None => (None, None),
+        }
+    }
+
+    fn new_shadow_replay_pool_with_status<TH: TaskHandler>(
+        handler_count: usize,
+        threads: usize,
+        commit: bool,
+        status: StatusConfig,
+    ) -> Arc<SchedulerPool<PooledScheduler<TH>, TH>> {
+        let (transaction_status_sender, log_messages_bytes_limit) = split_status(status);
         let pool = SchedulerPool::<PooledScheduler<TH>, _>::new_for_verification(
             Some(handler_count),
-            None,
-            None,
+            log_messages_bytes_limit,
+            transaction_status_sender,
             None,
             None,
         );
@@ -4418,28 +4706,42 @@ mod tests {
         tx1: ReplayTransaction,
         commit: bool,
     ) -> Arc<Speculation> {
+        let transaction_count = bank.transaction_count();
+        let (result, speculation) = shadow_replay_pair(bank.clone(), tx0, tx1, commit, None);
+        assert_matches!(result, Ok(()));
+        // Shadow replay never changes what is committed: both tasks, once.
+        assert_eq!(
+            bank.transaction_count(),
+            transaction_count.checked_add(2).unwrap()
+        );
+        speculation
+    }
+
+    /// `run_shadow_replay_pair_with`, with `status` set on the pool, returning the session's
+    /// result instead of requiring it to be `Ok`. Task 1 is still executed early.
+    fn shadow_replay_pair(
+        bank: Arc<Bank>,
+        tx0: ReplayTransaction,
+        tx1: ReplayTransaction,
+        commit: bool,
+        status: StatusConfig,
+    ) -> (Result<()>, Arc<Speculation>) {
         let _progress = sleepless_testing::setup(&[
             &CheckPoint::BufferedOrDroppedTask(1),
             &CheckPoint::Speculated(1),
             &TestCheckPoint::AfterSpeculated,
         ]);
         // One handler thread: task 0 is executing (stalled) when task 1 arrives.
-        let pool = new_shadow_replay_pool_with_commit::<StallUntilSpeculatedHandler>(1, 1, commit);
-        let scheduler = pool.do_take_scheduler(SchedulingContext::new(bank.clone()));
+        let pool =
+            new_shadow_replay_pool_with_status::<StallUntilSpeculatedHandler>(1, 1, commit, status);
+        let scheduler = pool.do_take_scheduler(SchedulingContext::new(bank));
         let speculation = scheduler.inner.thread_manager.speculation.clone().unwrap();
         scheduler.schedule_execution(tx0, 0).unwrap();
         scheduler.schedule_execution(tx1, 1).unwrap();
 
-        let transaction_count = bank.transaction_count();
         let ((result, _timings), scheduler_inner) = scheduler.into_inner();
-        assert_matches!(result, Ok(()));
         // Joins all threads, so every comparison has been made.
         drop::<PooledSchedulerInner<_, _>>(scheduler_inner);
-        // Shadow replay never changes what is committed: both tasks, once.
-        assert_eq!(
-            bank.transaction_count(),
-            transaction_count.checked_add(2).unwrap()
-        );
         let counts: Vec<_> = [
             speculation::Event::QueueFull,
             speculation::Event::Offered,
@@ -4462,7 +4764,402 @@ mod tests {
                 (speculation::Event::Speculated, 1)
             ]
         );
+        (result, speculation)
+    }
+
+    /// Replays `txs` with shadow replay off, `status` set on the pool, and returns the
+    /// session's result.
+    fn plain_replay(
+        bank: &Arc<Bank>,
+        txs: Vec<ReplayTransaction>,
+        status: StatusConfig,
+    ) -> Result<()> {
+        let (transaction_status_sender, log_messages_bytes_limit) = split_status(status);
+        let pool = DefaultSchedulerPool::new_for_verification(
+            Some(1),
+            log_messages_bytes_limit,
+            transaction_status_sender,
+            None,
+            None,
+        );
+        let scheduler = pool.do_take_scheduler(SchedulingContext::new(bank.clone()));
+        for (tx, task_id) in txs.into_iter().zip(0..) {
+            scheduler.schedule_execution(tx, task_id).unwrap();
+        }
+        let ((result, _timings), scheduler_inner) = scheduler.into_inner();
+        drop::<PooledSchedulerInner<_, _>>(scheduler_inner);
+        result
+    }
+
+    fn replay_pipeline(verify: bool) -> ReplayPipelineConfig {
+        ReplayPipelineConfig {
+            verify,
+            panic_in_deferred_finish: false,
+        }
+    }
+
+    /// A pool for the replay pipeline tests, set up as an RPC node's replay (status sender,
+    /// vote sender, priority-fee cache), with `pipeline`, and with shadow replay (one
+    /// speculation thread; commit mode if `Some(true)`) if `shadow`.
+    fn new_replay_pipeline_pool<TH: TaskHandler>(
+        handler_count: usize,
+        status: crossbeam_channel::Sender<TransactionStatusMessage>,
+        pipeline: Option<ReplayPipelineConfig>,
+        shadow: Option<bool>,
+    ) -> Arc<SchedulerPool<PooledScheduler<TH>, TH>> {
+        let (vote_sender, _vote_receiver) = crossbeam_channel::unbounded();
+        let pool = SchedulerPool::<PooledScheduler<TH>, _>::new_for_verification(
+            Some(handler_count),
+            None,
+            Some(TransactionStatusSender {
+                sender: status,
+                dependency_tracker: None,
+            }),
+            Some(vote_sender),
+            Some(Arc::new(PrioritizationFeeCache::default())),
+        );
+        if let Some(pipeline) = pipeline {
+            pool.replay_pipeline.set(pipeline).unwrap();
+        }
+        if let Some(commit) = shadow {
+            pool.shadow_replay
+                .set(ShadowReplayConfig {
+                    versions: Arc::new(AccountVersions::new(20)),
+                    threads: 1,
+                    max_idle_sleep: speculation::DEFAULT_MAX_IDLE_SLEEP,
+                    commit,
+                })
+                .unwrap();
+        }
+        pool
+    }
+
+    #[test]
+    fn test_replay_pipeline_matches_normal_replay() {
+        agave_logger::setup();
+
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10_000_000_000);
+        let recipients: Vec<Pubkey> = (0..6).map(|_| Pubkey::new_unique()).collect();
+        // A conflict chain on the mint (each transfer write-locks it), the 4th one failing
+        // (insufficient funds, committed anyway).
+        let txs = || {
+            recipients
+                .iter()
+                .zip(0u64..)
+                .map(|(recipient, index)| {
+                    let lamports = if index == 3 {
+                        20_000_000_000
+                    } else {
+                        1_000_000 + index
+                    };
+                    ReplayTransaction::from(system_transaction::transfer(
+                        &mint_keypair,
+                        recipient,
+                        lamports,
+                        genesis_config.hash(),
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
+        let replay = |pipeline: Option<ReplayPipelineConfig>| {
+            let bank = Bank::new_for_tests(&genesis_config);
+            let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
+            let (sender, receiver) = crossbeam_channel::unbounded();
+            let pool = new_replay_pipeline_pool::<DefaultTaskHandler>(2, sender, pipeline, None);
+            let scheduler = pool.do_take_scheduler(SchedulingContext::new(bank.clone()));
+            for (tx, task_id) in txs().into_iter().zip(0..) {
+                scheduler.schedule_execution(tx, task_id).unwrap();
+            }
+            let ((result, _timings), scheduler_inner) = scheduler.into_inner();
+            // Every status batch was sent before the session's result. Their order may differ.
+            let mut statuses = status_batches(&receiver);
+            statuses.sort();
+            drop::<PooledSchedulerInner<_, _>>(scheduler_inner);
+            bank.freeze();
+            (result, statuses, bank.hash())
+        };
+        let expected = replay(None);
+        assert_matches!(expected.0, Ok(()));
+        assert_eq!(expected.1.len(), 6);
+        let deferred_before = REPLAY_DEFERRED_FINISH_US.get_sample_count();
+        assert_eq!(replay(Some(replay_pipeline(false))), expected);
+        // The finishes were deferred (other tests may add more).
+        assert!(REPLAY_DEFERRED_FINISH_US.get_sample_count() >= deferred_before + 6);
+    }
+
+    #[test]
+    fn test_replay_pipeline_commit_mode_sends_same_statuses() {
+        agave_logger::setup();
+
+        // A false conflict: tx1's early result is committed, and its deferred finish sends what
+        // executing it would have.
+        let keys = SharedLockPairKeys::new();
+        let replay = |pipeline_and_commit: bool| {
+            let (bank, _bank_forks, tx0, tx1) = shared_lock_pair_on(&keys, 100_000_000, false);
+            let (sender, receiver) = crossbeam_channel::unbounded();
+            let result = if pipeline_and_commit {
+                let _progress = sleepless_testing::setup(&[
+                    &CheckPoint::BufferedOrDroppedTask(1),
+                    &CheckPoint::Speculated(1),
+                    &TestCheckPoint::AfterSpeculated,
+                ]);
+                let pool = new_replay_pipeline_pool::<StallUntilSpeculatedHandler>(
+                    1,
+                    sender,
+                    Some(replay_pipeline(false)),
+                    Some(true),
+                );
+                let scheduler = pool.do_take_scheduler(SchedulingContext::new(bank.clone()));
+                let speculation = scheduler.inner.thread_manager.speculation.clone().unwrap();
+                scheduler.schedule_execution(tx0, 0).unwrap();
+                scheduler.schedule_execution(tx1, 1).unwrap();
+                let ((result, _timings), scheduler_inner) = scheduler.into_inner();
+                drop::<PooledSchedulerInner<_, _>>(scheduler_inner);
+                assert_eq!(speculation.count(speculation::Event::CommittedByVersion), 1);
+                result
+            } else {
+                plain_replay(
+                    &bank,
+                    vec![tx0, tx1],
+                    Some((
+                        TransactionStatusSender {
+                            sender,
+                            dependency_tracker: None,
+                        },
+                        None,
+                    )),
+                )
+            };
+            let mut statuses = status_batches(&receiver);
+            statuses.sort();
+            bank.freeze();
+            (result, statuses, bank.hash())
+        };
+        let expected = replay(false);
+        assert_matches!(expected.0, Ok(()));
+        assert_eq!(expected.1.len(), 2);
+        assert_eq!(replay(true), expected);
+    }
+
+    #[test]
+    fn test_replay_pipeline_session_waits_for_deferred_finish() {
+        agave_logger::setup();
+
+        // The deferred finish only starts once the session is ending: its result must still
+        // come after it.
+        let _progress = sleepless_testing::setup(&[
+            &CheckPoint::SessionEnding,
+            &CheckPoint::BeforeDeferredFinish(0),
+        ]);
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10_000_000_000);
+        let bank = Bank::new_for_tests(&genesis_config);
+        let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        let pool = new_replay_pipeline_pool::<DefaultTaskHandler>(
+            1,
+            sender,
+            Some(replay_pipeline(false)),
+            None,
+        );
+        let scheduler = pool.do_take_scheduler(SchedulingContext::new(bank.clone()));
+        let tx = ReplayTransaction::from(system_transaction::transfer(
+            &mint_keypair,
+            &Pubkey::new_unique(),
+            1_000_000,
+            genesis_config.hash(),
+        ));
+        scheduler.schedule_execution(tx, 0).unwrap();
+        let ((result, _timings), scheduler_inner) = scheduler.into_inner();
+        assert_matches!(result, Ok(()));
+        assert_eq!(status_batches(&receiver).len(), 1);
+        drop::<PooledSchedulerInner<_, _>>(scheduler_inner);
+    }
+
+    #[test]
+    #[should_panic(expected = "deferred finish panic for tests")]
+    fn test_replay_pipeline_deferred_finish_panic_aborts() {
+        agave_logger::setup();
+
+        let _progress = sleepless_testing::setup(&[
+            &CheckPoint::SessionEnding,
+            &CheckPoint::BeforeDeferredFinish(0),
+            &CheckPoint::SchedulerThreadAborted,
+            &TestCheckPoint::AfterSchedulerThreadAborted,
+        ]);
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10_000_000_000);
+        let bank = Bank::new_for_tests(&genesis_config);
+        let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        let pool = new_replay_pipeline_pool::<DefaultTaskHandler>(
+            1,
+            sender,
+            Some(ReplayPipelineConfig {
+                verify: false,
+                panic_in_deferred_finish: true,
+            }),
+            None,
+        );
+        let scheduler = pool.do_take_scheduler(SchedulingContext::new(bank.clone()));
+        let tx = ReplayTransaction::from(system_transaction::transfer(
+            &mint_keypair,
+            &Pubkey::new_unique(),
+            1_000_000,
+            genesis_config.hash(),
+        ));
+        scheduler.schedule_execution(tx, 0).unwrap();
+        let ((result, _timings), mut scheduler_inner) = scheduler.into_inner();
+        // The commit happened (the bank is right); only its finish is missing.
+        assert_matches!(result, Ok(()));
+        assert_eq!(bank.transaction_count(), 1);
+        assert!(receiver.try_recv().is_err());
+        // The scheduler aborted instead of finishing the session normally...
+        sleepless_testing::at(TestCheckPoint::AfterSchedulerThreadAborted);
+        // ...and the handler's panic propagates when its threads are joined, as for any
+        // handler panic.
+        scheduler_inner.thread_manager.ensure_join_threads(false);
+    }
+
+    /// Replays `setup`'s tx0 then tx1 (conflicting; tx1 is executed early while tx0 is held)
+    /// with shadow replay (not committing) and the replay pipeline, and with neither. Asserts
+    /// the same session result and bank hash. Returns the pipeline run's speculation.
+    fn prefetch_matches_normal_replay(
+        setup: impl Fn() -> (
+            Arc<Bank>,
+            Arc<RwLock<BankForks>>,
+            ReplayTransaction,
+            ReplayTransaction,
+        ),
+        verify: bool,
+    ) -> Arc<Speculation> {
+        let (bank, _bank_forks, tx0, tx1) = setup();
+        let expected_result = plain_replay(&bank, vec![tx0, tx1], None);
+        bank.freeze();
+        let expected = (expected_result, bank.hash());
+
+        let (bank, _bank_forks, tx0, tx1) = setup();
+        let _progress = sleepless_testing::setup(&[
+            &CheckPoint::BufferedOrDroppedTask(1),
+            &CheckPoint::Speculated(1),
+            &TestCheckPoint::AfterSpeculated,
+        ]);
+        let (sender, _receiver) = crossbeam_channel::unbounded();
+        let pool = new_replay_pipeline_pool::<StallUntilSpeculatedHandler>(
+            1,
+            sender,
+            Some(replay_pipeline(verify)),
+            Some(false),
+        );
+        let scheduler = pool.do_take_scheduler(SchedulingContext::new(bank.clone()));
+        let speculation = scheduler.inner.thread_manager.speculation.clone().unwrap();
+        scheduler.schedule_execution(tx0, 0).unwrap();
+        scheduler.schedule_execution(tx1, 1).unwrap();
+        let ((result, _timings), scheduler_inner) = scheduler.into_inner();
+        drop::<PooledSchedulerInner<_, _>>(scheduler_inner);
+        assert_eq!(speculation.count(speculation::Event::Speculated), 1);
+        bank.freeze();
+        assert_eq!((result, bank.hash()), expected);
         speculation
+    }
+
+    #[test_case(false; "trusted")]
+    #[test_case(true; "verified")]
+    fn test_replay_pipeline_prefetch(verify: bool) {
+        agave_logger::setup();
+
+        let used = |accounts: u64| {
+            if verify {
+                PrefetchCounts {
+                    hits: 0,
+                    verified: accounts,
+                    mismatches: 0,
+                }
+            } else {
+                PrefetchCounts {
+                    hits: accounts,
+                    verified: 0,
+                    mismatches: 0,
+                }
+            }
+        };
+
+        // tx0 changes the fee payer both pay with (the mint): tx1 loads it again, but takes the
+        // untouched `shared` account and its own recipient (neither exists) from its early run.
+        // The system program is a program: never taken.
+        let keys = SharedLockPairKeys::new();
+        let speculation = prefetch_matches_normal_replay(
+            || shared_lock_pair_on(&keys, 100_000_000, true),
+            verify,
+        );
+        assert_eq!(speculation.prefetch_counts(), used(2));
+
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10_000_000_000);
+        let mint = address_of(&mint_keypair);
+        let (other_payer, closing) = (Keypair::new(), Keypair::new());
+        let created = Pubkey::new_unique();
+        let funded_bank = || {
+            let bank = Bank::new_for_tests(&genesis_config);
+            let (bank, bank_forks) = setup_dummy_fork_graph(bank);
+            for payer in [&other_payer, &closing] {
+                bank.transfer(1_000_000_000, &mint_keypair, &address_of(payer))
+                    .unwrap();
+            }
+            (bank, bank_forks)
+        };
+        let transfer = |from: &Keypair, to: &Pubkey, lamports: u64| {
+            ReplayTransaction::from(system_transaction::transfer(
+                from,
+                to,
+                lamports,
+                genesis_config.hash(),
+            ))
+        };
+
+        // tx0 creates the account tx1 transfers to: loaded again; only tx1's payer is taken.
+        let speculation = prefetch_matches_normal_replay(
+            || {
+                let (bank, bank_forks) = funded_bank();
+                (
+                    bank,
+                    bank_forks,
+                    transfer(&mint_keypair, &created, 100_000_000),
+                    transfer(&other_payer, &created, 100_000_000),
+                )
+            },
+            verify,
+        );
+        assert_eq!(speculation.prefetch_counts(), used(1));
+
+        // tx0 closes the account tx1 transfers 1 lamport to: loaded again, so tx1 fails (rent),
+        // unlike its early run.
+        let speculation = prefetch_matches_normal_replay(
+            || {
+                let (bank, bank_forks) = funded_bank();
+                (
+                    bank,
+                    bank_forks,
+                    transfer(&closing, &mint, 1_000_000_000),
+                    transfer(&other_payer, &address_of(&closing), 1),
+                )
+            },
+            verify,
+        );
+        assert_eq!(speculation.prefetch_counts(), used(1));
     }
 
     #[test]
@@ -4593,11 +5290,7 @@ mod tests {
         let bank = Bank::new_for_tests(genesis_config);
         let (bank, bank_forks) = setup_dummy_fork_graph(bank);
         let other_payer = &keys.other_payer;
-        let other_payer_address =
-            system_transaction::transfer(other_payer, &Pubkey::new_unique(), 1, Hash::default())
-                .message
-                .account_keys[0];
-        bank.transfer(1_000_000_000, mint_keypair, &other_payer_address)
+        bank.transfer(1_000_000_000, mint_keypair, &address_of(other_payer))
             .unwrap();
         let shared = keys.shared;
         let tx1_payer = if same_payer {
@@ -4715,6 +5408,277 @@ mod tests {
         ] {
             assert_eq!(count(event), 0, "{event:?}");
         }
+    }
+
+    /// The address of `keypair` (no signer dependency here).
+    fn address_of(keypair: &Keypair) -> Pubkey {
+        system_transaction::transfer(keypair, &Pubkey::new_unique(), 1, Hash::default())
+            .message
+            .account_keys[0]
+    }
+
+    fn assert_no_commit(speculation: &Speculation) {
+        for event in [
+            speculation::Event::CommittedByVersion,
+            speculation::Event::CommittedByValue,
+            speculation::Event::CommitFallback,
+        ] {
+            assert_eq!(speculation.count(event), 0, "{event:?}");
+        }
+    }
+
+    /// With `loaderv3_programdata_size_floor` active, replay loads no implicit read locks, and
+    /// only the program rule (a program input changed by version) refuses the commit. Without it,
+    /// the programdata implicit read lock refuses it first.
+    #[test_case(true; "programdata_size_floor")]
+    #[test_case(false; "implicit_read_locks")]
+    fn test_shadow_replay_commit_refuses_after_program_upgrade(programdata_size_floor: bool) {
+        agave_logger::setup();
+
+        let loader: Pubkey = "BPFLoaderUpgradeab1e11111111111111111111111"
+            .parse()
+            .unwrap();
+        let rent: Pubkey = "SysvarRent111111111111111111111111111111111"
+            .parse()
+            .unwrap();
+        let clock: Pubkey = "SysvarC1ock11111111111111111111111111111111"
+            .parse()
+            .unwrap();
+        let elf = include_bytes!("../../programs/bpf_loader/test_elfs/out/sbpfv3_return_ok.so");
+        let GenesisConfigInfo {
+            mut genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(100_000_000_000);
+        if !programdata_size_floor {
+            // agave_feature_set::loaderv3_programdata_size_floor::id()
+            let feature: Pubkey = "8whkDenELnfwYLirBc4Wb4H2Z1z5K7tiykpdxJS7cWg1"
+                .parse()
+                .unwrap();
+            assert!(genesis_config.accounts.remove(&feature).is_some());
+        }
+        let mint = address_of(&mint_keypair);
+        let invoker_keypair = Keypair::new();
+        let invoker = address_of(&invoker_keypair);
+        // A deployed program, upgradeable by the mint, and a buffer to upgrade it with, put in
+        // genesis so that both replays below start from the same state.
+        let (program, programdata, buffer) = {
+            let throwaway = Bank::new_for_tests(&genesis_config);
+            let program = solana_runtime::loader_utils::create_program_with_elf(
+                &throwaway, &loader, &mint, elf,
+            );
+            let buffer =
+                solana_runtime::loader_utils::create_buffer_with_elf(&throwaway, &mint, elf);
+            let mut copy = |address: Pubkey| {
+                let account = throwaway.get_account(&address).unwrap();
+                genesis_config.accounts.insert(address, account.into());
+            };
+            copy(program);
+            copy(buffer);
+            // UpgradeableLoaderState::Program: a u32 tag, then the programdata address.
+            let programdata =
+                Pubkey::try_from(&genesis_config.accounts[&program].data[4..36]).unwrap();
+            let account = throwaway.get_account(&programdata).unwrap();
+            genesis_config.accounts.insert(programdata, account.into());
+            (program, programdata, buffer)
+        };
+        // A transfer signed by `payer`, rewritten. The signature stays the template's (replay
+        // doesn't verify it), so `lamports` must differ between rewrites from one payer, and so
+        // must the rewritten message.
+        let custom = |payer: &Keypair,
+                      lamports: u64,
+                      keys: Vec<Pubkey>,
+                      readonly_unsigned: u8,
+                      accounts: Vec<u8>,
+                      data: Vec<u8>| {
+            let mut tx = system_transaction::transfer(
+                payer,
+                &Pubkey::default(),
+                lamports,
+                genesis_config.hash(),
+            );
+            tx.message.instructions[0].program_id_index =
+                u8::try_from(keys.len().checked_sub(1).unwrap()).unwrap();
+            tx.message.account_keys = keys;
+            tx.message.header.num_readonly_unsigned_accounts = readonly_unsigned;
+            tx.message.instructions[0].accounts = accounts;
+            tx.message.instructions[0].data = data;
+            tx
+        };
+        // Distinct data too: the status cache also rejects a message it has seen.
+        let invoke = |n: u8| {
+            custom(
+                &invoker_keypair,
+                u64::from(n),
+                vec![invoker, program],
+                1,
+                vec![],
+                vec![n],
+            )
+        };
+        // UpgradeableLoaderInstruction::Upgrade: programdata, program, buffer, spill, rent,
+        // clock, authority.
+        let upgrade = custom(
+            &mint_keypair,
+            1,
+            vec![mint, programdata, program, buffer, rent, clock, loader],
+            3,
+            vec![1, 2, 3, 0, 4, 5, 0],
+            vec![3, 0, 0, 0],
+        );
+
+        // tx0 upgrades the program, tx1 invokes it (read-locking it, so it waits for tx0).
+        let replay = |commit_mode: bool| {
+            let (root, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+            root.transfer(1_000_000_000, &mint_keypair, &invoker)
+                .unwrap();
+            // Fixed tick hashes keep every run's bank hash identical. The upgrade must be in a
+            // later slot than the deployment (slot 0).
+            while !root.is_complete() {
+                root.register_tick_for_test(&Hash::new_from_array([1; 32]));
+            }
+            let bank =
+                Bank::new_from_parent_with_bank_forks(&bank_forks, root, SlotLeader::default(), 1);
+            // Loads the program into the cache, so the early run isn't a cache miss.
+            assert_eq!(bank.process_transaction(&invoke(1)), Ok(()));
+            // Built as replay builds them: implicit read locks only without the feature.
+            let txs = [upgrade.clone(), invoke(2)]
+                .map(|tx| bank.replay_transaction_for_tests(tx).unwrap());
+            assert_eq!(
+                txs[1].implicit_read_locks().is_empty(),
+                programdata_size_floor
+            );
+            let result = if commit_mode {
+                let [tx0, tx1] = txs;
+                let (result, speculation) = shadow_replay_pair(bank.clone(), tx0, tx1, true, None);
+                assert_no_commit(&speculation);
+                // The early run's inputs were captured: the refusal isn't for lack of them.
+                assert_eq!(speculation.count(speculation::Event::InputsUnavailable), 0);
+                // The early result was compared with the execution and differed. (With zero
+                // fees, the bank hash alone wouldn't tell an Ok invoke from a failed one.)
+                assert_eq!(speculation.count(speculation::Event::StaleMismatch), 1);
+                result
+            } else {
+                plain_replay(&bank, txs.into(), None)
+            };
+            assert_eq!(
+                bank.get_signature_status(&upgrade.signatures[0]),
+                Some(Ok(()))
+            );
+            let invoke_status = bank.get_signature_status(&invoke(2).signatures[0]);
+            bank.freeze();
+            (result, invoke_status, bank.hash())
+        };
+        let expected = replay(false);
+        // The upgraded program isn't usable in its upgrade's slot: the invoke failed, while its
+        // early run (before the upgrade) succeeded.
+        assert_matches!(expected.1, Some(Err(_)));
+        assert_eq!(replay(true), expected);
+    }
+
+    #[test]
+    fn test_shadow_replay_commit_duplicate_falls_back() {
+        agave_logger::setup();
+
+        // The same transaction twice. Fees are 0 and it moves 0 lamports, so the early run of the
+        // second one is unchanged by value; only the bank's re-check (the status cache) refuses
+        // its commit, and the normal execution reports AlreadyProcessed.
+        let keys = SharedLockPairKeys::new();
+        let tx = || {
+            ReplayTransaction::from(system_transaction::transfer(
+                &keys.other_payer,
+                &keys.recipients[0],
+                0,
+                keys.genesis.genesis_config.hash(),
+            ))
+        };
+        let replay = |commit_mode: bool| {
+            let (bank, _bank_forks, _tx0, _tx1) = shared_lock_pair_on(&keys, 100_000_000, false);
+            let result = if commit_mode {
+                let (result, speculation) =
+                    shadow_replay_pair(bank.clone(), tx(), tx(), true, None);
+                assert_eq!(speculation.count(speculation::Event::CommitFallback), 1);
+                for event in [
+                    speculation::Event::CommittedByVersion,
+                    speculation::Event::CommittedByValue,
+                ] {
+                    assert_eq!(speculation.count(event), 0, "{event:?}");
+                }
+                result
+            } else {
+                plain_replay(&bank, vec![tx(), tx()], None)
+            };
+            bank.freeze();
+            (result, bank.hash())
+        };
+        let expected = replay(false);
+        assert_eq!(expected.0, Err(TransactionError::AlreadyProcessed));
+        assert_eq!(replay(true), expected);
+    }
+
+    /// The transaction status batches sent, without their send time, in the order sent (the
+    /// order `TransactionStatusService` consumes them).
+    fn status_batches(receiver: &Receiver<TransactionStatusMessage>) -> Vec<String> {
+        receiver
+            .try_iter()
+            .filter_map(|message| match message {
+                TransactionStatusMessage::Batch((batch, _work_sequence)) => Some(format!(
+                    "{:?}",
+                    (
+                        &batch.transaction_indexes,
+                        batch.slot,
+                        batch.bank_id,
+                        &batch.transactions,
+                        &batch.commit_results,
+                        &batch.balances,
+                        &batch.token_balances,
+                        &batch.costs,
+                    )
+                )),
+                TransactionStatusMessage::Freeze(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_shadow_replay_commit_sends_same_statuses() {
+        agave_logger::setup();
+
+        // A false conflict, as an RPC node replays it: statuses sent, logs limited (to 10 bytes,
+        // so they are truncated). tx1's early result is committed, and its status must be what
+        // executing it would have sent.
+        let keys = SharedLockPairKeys::new();
+        let replay = |commit_mode: bool| {
+            let (sender, receiver) = crossbeam_channel::unbounded();
+            let status = Some((
+                TransactionStatusSender {
+                    sender,
+                    dependency_tracker: None,
+                },
+                Some(10),
+            ));
+            let (bank, _bank_forks, tx0, tx1) = shared_lock_pair_on(&keys, 100_000_000, false);
+            let result = if commit_mode {
+                let (result, speculation) =
+                    shadow_replay_pair(bank.clone(), tx0, tx1, true, status);
+                assert_eq!(speculation.count(speculation::Event::CommittedByVersion), 1);
+                result
+            } else {
+                plain_replay(&bank, vec![tx0, tx1], status)
+            };
+            assert_matches!(result, Ok(()));
+            bank.freeze();
+            (status_batches(&receiver), bank.hash())
+        };
+        let expected = replay(false);
+        assert_eq!(expected.0.len(), 2);
+        assert!(
+            expected
+                .0
+                .iter()
+                .all(|batch| batch.contains("Log truncated"))
+        );
+        assert_eq!(replay(true), expected);
     }
 
     #[test]

@@ -3836,6 +3836,20 @@ impl Bank {
         self.register_tick_for_test(&Hash::default())
     }
 
+    /// `tx` as replay builds it from an entry (`verify_transaction` with `HashOnly`, as in
+    /// `blockstore_processor`'s replay): signatures aren't checked, and implicit read locks are
+    /// loaded only if this bank's features say so (unlike `ReplayTransaction::from`).
+    #[cfg(feature = "dev-context-only-utils")]
+    pub fn replay_transaction_for_tests(
+        &self,
+        tx: Transaction,
+    ) -> Result<RuntimeTransaction<ResolvedTransactionView<bytes::Bytes>>> {
+        let data = wincode::serialize(&VersionedTransaction::from(tx)).unwrap();
+        let view = UnsanitizedTransactionView::try_new_unsanitized(bytes::Bytes::from(data))
+            .map_err(|_| TransactionError::SanitizeFailure)?;
+        self.verify_transaction(view, TransactionVerificationMode::HashOnly)
+    }
+
     pub fn is_complete(&self) -> bool {
         self.tick_height() == self.max_tick_height()
     }
@@ -7160,10 +7174,14 @@ impl InvokeContextCallback for Bank {
 
 impl TransactionProcessingCallback for Bank {
     fn get_account_shared_data(&self, pubkey: &Pubkey) -> Option<AccountSharedData> {
-        self.rc
-            .accounts
-            .load_with_fixed_root(&self.ancestors, pubkey, None::<fn(_, &_, _) -> _>)
-            .map(|(account, _slot)| account)
+        // Unified scheduler replay pipeline only: a no-op unless a prefetch was
+        // installed on this thread around the current transaction's execution.
+        crate::transaction_execution::load_account_with_prefetch(self.bank_id, pubkey, || {
+            self.rc
+                .accounts
+                .load_with_fixed_root(&self.ancestors, pubkey, None::<fn(_, &_, _) -> _>)
+                .map(|(account, _slot)| account)
+        })
     }
 
     fn inspect_account(&self, address: &Pubkey, account_state: AccountState, _is_writable: bool) {

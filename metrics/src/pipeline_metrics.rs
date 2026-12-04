@@ -525,6 +525,66 @@ pub static SHADOW_REPLAY_READY_LEAD_US: LazyLock<Histogram> = LazyLock::new(|| {
     )
 });
 
+/// 1 when the replay pipeline changes (`AGAVE_REPLAY_PIPELINE=1`) were enabled
+/// for the unified scheduler pool at startup, else 0:
+/// - deferred finish: a transaction's vote forwarding, priority-fee cache
+///   update and transaction-status batch run after its account locks are
+///   handed back (the block cost-limit check still runs before). Status and
+///   Geyser notifications of conflicting transactions can then arrive out of
+///   block order; all of a block's still arrive before its bank is frozen;
+/// - prefetch (with shadow replay on): a transaction executed early whose early
+///   result is not committed loads, from that early run, the accounts proven
+///   unchanged since (by version; programs never), instead of from accounts-db.
+///
+/// With it on, `agave_replay_task_duration_us{part="handle"}` no longer
+/// includes the deferred work: add `agave_replay_deferred_finish_us` to compare
+/// with flag-off numbers. Shadow replay's input comparison
+/// (`valid_inputs_differ`, `stale_same_inputs_*`) is biased for prefetched
+/// accounts (both executions see the same values by construction) unless
+/// `AGAVE_REPLAY_PIPELINE_VERIFY=1`.
+pub static REPLAY_PIPELINE_ENABLED: LazyLock<prometheus::Gauge> = LazyLock::new(|| {
+    crate::prometheus_metrics::register_gauge(
+        "agave_replay_pipeline_enabled",
+        "Whether the replay pipeline changes (deferred finish, prefetch) are enabled",
+    )
+});
+
+/// Replay pipeline (`AGAVE_REPLAY_PIPELINE=1`): wall time of each transaction's
+/// deferred finish (vote forwarding, priority-fee cache update and
+/// transaction-status batch), run by its handler after handing the task back,
+/// in microseconds.
+pub static REPLAY_DEFERRED_FINISH_US: LazyLock<Histogram> = LazyLock::new(|| {
+    register_histogram(
+        "agave_replay_deferred_finish_us",
+        "Wall time of a replayed transaction's deferred finish, in microseconds",
+    )
+});
+
+/// Replay pipeline: time a block's end waited for deferred finishes still
+/// running, in microseconds; observed only for blocks that had to wait.
+pub static REPLAY_DEFERRED_FINISH_WAIT_US: LazyLock<Histogram> = LazyLock::new(|| {
+    register_histogram(
+        "agave_replay_deferred_finish_wait_us",
+        "Time a block's end waited for deferred finishes, in microseconds",
+    )
+});
+
+/// Replay pipeline: accounts a real execution loaded from its early run's
+/// prefetched inputs, labeled by `outcome`:
+/// - `hit`: served from the prefetch (accounts-db not read);
+/// - `verified` / `mismatch` (`AGAVE_REPLAY_PIPELINE_VERIFY=1` only, instead
+///   of `hit`): also loaded from accounts-db, which is what is used, and equal
+///   / different. Any `mismatch` means the prefetch rule is wrong: it must
+///   stay 0.
+pub static REPLAY_PREFETCH_ACCOUNTS_TOTAL: LazyLock<prometheus::IntCounterVec> =
+    LazyLock::new(|| {
+        crate::prometheus_metrics::register_int_counter_vec(
+            "agave_replay_prefetch_accounts_total",
+            "Accounts loaded from an early run's prefetched inputs, by outcome",
+            &["outcome"],
+        )
+    });
+
 /// Time spent inside a Geyser plugin notify callback, labeled by
 /// `notifier`: `account_update`, `slot_status`, `deshred_transaction`,
 /// `transaction`.
@@ -997,6 +1057,10 @@ mod tests {
         SHADOW_REPLAY_SESSION_END_WAIT_US.observe(0.0);
         SHADOW_REPLAY_READY_LEAD_US.observe(0.0);
         SHADOW_REPLAY_TOTAL.with_label_values(&["stale_same_inputs_match"]);
+        REPLAY_PIPELINE_ENABLED.get();
+        REPLAY_DEFERRED_FINISH_US.observe(0.0);
+        REPLAY_DEFERRED_FINISH_WAIT_US.observe(0.0);
+        REPLAY_PREFETCH_ACCOUNTS_TOTAL.with_label_values(&["hit"]);
 
         // Resolves all queue x part children of the replay task histogram.
         for (queue, children) in REPLAY_TASK_QUEUES

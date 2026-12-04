@@ -33,6 +33,14 @@
 //! (`Bank::commit_speculatively_executed_transactions`). This changes what is
 //! committed, so any hole in that proof would change the bank hash.
 //!
+//! Prefetch (replay pipeline, `AGAVE_REPLAY_PIPELINE=1`): when an early result
+//! is not committed, the real execution takes from it the accounts proven
+//! unchanged by version ([`prefetch_set`]) instead of loading them from
+//! accounts-db (`install_prefetched_accounts`). The proof is the same as for a
+//! commit by version, per account. Those accounts then look the same to both
+//! executions by construction, so the input comparison below is biased for
+//! them unless the prefetch is verified (`AGAVE_REPLAY_PIPELINE_VERIFY=1`).
+//!
 //! Versions: every commit bumps the versions of the accounts it may have changed
 //! (`version_bump_set`) BEFORE the handler reports the task finished, with
 //! `Release`; an early execution reads the versions of all accounts its
@@ -45,17 +53,18 @@ use {
     crossbeam_channel::{Receiver, Sender, TryRecvError},
     log::warn,
     solana_metrics::pipeline_metrics::{
-        SHADOW_REPLAY_COMPARE_DROPPED, SHADOW_REPLAY_DURATION_US, SHADOW_REPLAY_QUEUE_FULL,
-        SHADOW_REPLAY_READY_LEAD_US, SHADOW_REPLAY_SESSION_END_WAIT_US, SHADOW_REPLAY_TOTAL,
+        REPLAY_PREFETCH_ACCOUNTS_TOTAL, SHADOW_REPLAY_COMPARE_DROPPED, SHADOW_REPLAY_DURATION_US,
+        SHADOW_REPLAY_QUEUE_FULL, SHADOW_REPLAY_READY_LEAD_US, SHADOW_REPLAY_SESSION_END_WAIT_US,
+        SHADOW_REPLAY_TOTAL,
     },
     solana_pubkey::Pubkey,
     solana_runtime::{
         bank::{Bank, LoadAndExecuteTransactionsOutput},
         transaction_execution::{
-            LoadedInputs, TransactionEffects, enable_committed_effects_capture,
-            is_speculation_candidate, loaded_inputs_unchanged, program_inputs,
-            set_committed_effects_wanted, start_loaded_inputs_capture, take_committed_effects,
-            take_loaded_inputs, transaction_effects,
+            LoadedInputs, PrefetchCounts, PrefetchedAccounts, TransactionEffects,
+            enable_committed_effects_capture, is_speculation_candidate, loaded_inputs_unchanged,
+            program_inputs, set_committed_effects_wanted, start_loaded_inputs_capture,
+            take_committed_effects, take_loaded_inputs, transaction_effects,
         },
     },
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
@@ -390,6 +399,8 @@ pub(crate) struct SpeculativeResult {
     effects: TransactionEffects,
     /// The accounts the early execution loaded, `None` if not captured.
     inputs: Option<LoadedInputs>,
+    /// The bank it was executed on.
+    bank_id: u64,
     /// When the early result was ready.
     finished_at: Instant,
     /// Commit mode: the whole output, recorded as replay records, and the bank
@@ -462,6 +473,40 @@ pub(crate) fn commit_decision(
     inputs_unchanged().then_some(CommitBy::Value)
 }
 
+/// Replay pipeline: the accounts the real execution may take from the early
+/// run instead of loading them (see `install_prefetched_accounts`). Of the
+/// early run's `inputs` (sorted), those that are account keys (the first
+/// `account_keys_len` of `lock_set`) whose version did not change (`changed`,
+/// as for [`commit_decision`]), except programs (`program_inputs`), whose
+/// program cache state may change without the account changing.
+///
+/// Sound for the same reason as a commit by version, per account: called while
+/// the task holds all its locks, an account key whose version did not change
+/// since the early run read it has the state the early run loaded, and no
+/// other task can change it before the real execution is done.
+pub(crate) fn prefetch_set(
+    lock_set: &[Pubkey],
+    changed: &[bool],
+    account_keys_len: usize,
+    inputs: &LoadedInputs,
+) -> PrefetchedAccounts {
+    if lock_set.len() != changed.len() || account_keys_len > lock_set.len() {
+        return Vec::new();
+    }
+    let programs = program_inputs(inputs);
+    let unchanged_key = |address: &Pubkey| {
+        lock_set[..account_keys_len]
+            .iter()
+            .zip(&changed[..account_keys_len])
+            .any(|(key, changed)| key == address && !changed)
+    };
+    inputs
+        .iter()
+        .filter(|(address, _)| unchanged_key(address) && !programs.contains(address))
+        .cloned()
+        .collect()
+}
+
 /// The comparison events for one early result: the main one (`valid_*`,
 /// `stale_*` or `committed_unprocessed`), then the input comparison's, then the
 /// timing one; see `agave_shadow_replay_total`.
@@ -526,6 +571,9 @@ pub(crate) struct Speculation {
     unblocked: Mutex<HashMap<TaskKey, Instant>>,
     cancelled: AtomicBool,
     counts: [AtomicU64; EVENT_COUNT],
+    /// Replay pipeline: prefetched accounts by outcome, as in
+    /// `agave_replay_prefetch_accounts_total` (hit, verified, mismatch).
+    prefetch_counts: [AtomicU64; 3],
     /// Tests: the early execution of this task panics.
     #[cfg(test)]
     panic_on_task: Mutex<Option<OrderedTaskId>>,
@@ -547,8 +595,23 @@ impl Speculation {
             unblocked: Mutex::default(),
             cancelled: AtomicBool::new(false),
             counts: std::array::from_fn(|_| AtomicU64::new(0)),
+            prefetch_counts: std::array::from_fn(|_| AtomicU64::new(0)),
             #[cfg(test)]
             panic_on_task: Mutex::default(),
+        }
+    }
+
+    /// Replay pipeline: this scheduler's prefetched accounts by outcome so far.
+    #[cfg(test)]
+    pub(crate) fn prefetch_counts(&self) -> PrefetchCounts {
+        let [hits, verified, mismatches] = self
+            .prefetch_counts
+            .each_ref()
+            .map(|count| count.load(Ordering::Relaxed));
+        PrefetchCounts {
+            hits,
+            verified,
+            mismatches,
         }
     }
 
@@ -677,12 +740,21 @@ pub(crate) struct Speculated {
     commit: Option<(LoadAndExecuteTransactionsOutput, CommitBy)>,
     /// How the result was proven committable, kept after `commit` is taken.
     commit_by: Option<CommitBy>,
+    /// Replay pipeline: the accounts the real execution may take from the
+    /// early run (see [`prefetch_set`]); `None` if not enabled or committed.
+    prefetch: Option<PrefetchedAccounts>,
 }
 
 impl Speculated {
     /// The output to commit instead of executing, if proven committable.
     pub(crate) fn take_commit_output(&mut self) -> Option<LoadAndExecuteTransactionsOutput> {
         self.commit.take().map(|(output, _)| output)
+    }
+
+    /// Replay pipeline: the accounts the real execution may take from the
+    /// early run, if any.
+    pub(crate) fn take_prefetch(&mut self) -> Option<PrefetchedAccounts> {
+        self.prefetch.take()
     }
 }
 
@@ -704,6 +776,8 @@ pub(crate) fn new_speculation(
     max_idle_sleep: Duration,
     // Commit mode: what replay records.
     commit: Option<Recording>,
+    // Replay pipeline: whether real executions take prefetched accounts.
+    prefetch: bool,
 ) -> (
     Arc<Speculation>,
     SchedulerSpeculation,
@@ -729,6 +803,7 @@ pub(crate) fn new_speculation(
             shared: shared.clone(),
             compares: compare_sender,
             commit: commit.is_some(),
+            prefetch,
         },
         Speculator {
             shared,
@@ -851,12 +926,32 @@ pub(crate) struct HandlerSpeculation {
     compares: Sender<CompareJob>,
     /// Commit mode.
     commit: bool,
+    /// Replay pipeline: prefetch for real executions.
+    prefetch: bool,
 }
 
 impl HandlerSpeculation {
     /// Once per handler thread.
     pub(crate) fn enable_capture(&self) {
         enable_committed_effects_capture();
+    }
+
+    /// Replay pipeline: counts how one real execution used its prefetch.
+    /// Called after the task is handed back.
+    pub(crate) fn record_prefetch(&self, counts: PrefetchCounts) {
+        let counts = [
+            ("hit", counts.hits),
+            ("verified", counts.verified),
+            ("mismatch", counts.mismatches),
+        ];
+        for (total, (outcome, count)) in self.shared.prefetch_counts.iter().zip(counts) {
+            if count > 0 {
+                total.fetch_add(count, Ordering::Relaxed);
+                REPLAY_PREFETCH_ACCOUNTS_TOTAL
+                    .with_label_values(&[outcome])
+                    .inc_by(count);
+            }
+        }
     }
 
     /// Before the real execution of `task` on `bank`. Returns its early
@@ -894,10 +989,20 @@ impl HandlerSpeculation {
             .then(|| Self::committable(&mut result, &changed, bank))
             .flatten();
         let commit_by = commit.as_ref().map(|(_, by)| *by);
+        let mut prefetch = None;
         if commit.is_none() {
             set_committed_effects_wanted(true);
             // Capture the real execution's inputs, to compare them with the early one's.
             start_loaded_inputs_capture();
+            if self.prefetch && result.bank_id == bank.bank_id() {
+                prefetch = result
+                    .inputs
+                    .as_ref()
+                    .map(|inputs| {
+                        prefetch_set(&result.lock_set, &changed, result.account_keys_len, inputs)
+                    })
+                    .filter(|prefetch| !prefetch.is_empty());
+            }
         }
         Some(Speculated {
             result,
@@ -906,6 +1011,7 @@ impl HandlerSpeculation {
             real_start: Instant::now(),
             commit,
             commit_by,
+            prefetch,
         })
     }
 
@@ -1126,6 +1232,7 @@ impl Speculator {
             versions,
             effects,
             inputs,
+            bank_id: bank.bank_id(),
             finished_at: Instant::now(),
             output: self.commit.map(|_| (output, bank.bank_id())),
         });
@@ -1247,6 +1354,7 @@ mod tests {
                 loaded_accounts_data_size: 0,
             },
             inputs: None,
+            bank_id: 0,
             finished_at: Instant::now(),
             output: None,
         })
@@ -1258,6 +1366,57 @@ mod tests {
         for value in [None, Some("0"), Some(""), Some("true"), Some(" 1")] {
             assert!(!commit_requested(value), "{value:?}");
         }
+    }
+
+    #[test]
+    fn test_prefetch_set() {
+        let genesis_config =
+            solana_runtime::genesis_utils::create_genesis_config(1_000_000_000).genesis_config;
+        let bank = Bank::new_for_tests(&genesis_config);
+        let payer = *genesis_config
+            .accounts
+            .iter()
+            .find(|(_, account)| !account.executable && account.lamports > 0)
+            .unwrap()
+            .0;
+        // Executable: a program input.
+        let program: Pubkey = "11111111111111111111111111111111".parse().unwrap();
+        let [other, dead, programdata] = [0; 3].map(|_| Pubkey::new_unique());
+        let mut inputs: LoadedInputs = vec![
+            (payer, bank.get_account(&payer)),
+            (other, bank.get_account(&payer)),
+            (program, bank.get_account(&program)),
+            (dead, None),
+        ];
+        inputs.sort_by_key(|(address, _)| *address);
+        assert_eq!(program_inputs(&inputs), vec![program]);
+        // Account keys, then one implicit read lock.
+        let lock_set = [payer, other, program, dead, programdata];
+        let prefetched = |changed: [bool; 5], account_keys_len: usize| {
+            let set = prefetch_set(&lock_set, &changed, account_keys_len, &inputs);
+            // Entries as loaded, in input (address) order.
+            assert!(set.iter().all(|entry| inputs.contains(entry)));
+            assert!(set.is_sorted_by_key(|(address, _)| *address));
+            let mut addresses: Vec<_> = set.into_iter().map(|(address, _)| address).collect();
+            addresses.sort();
+            addresses
+        };
+        let sorted = |mut addresses: Vec<Pubkey>| {
+            addresses.sort();
+            addresses
+        };
+        // Nothing changed: every input but the program, accounts that didn't exist too.
+        assert_eq!(prefetched([false; 5], 4), sorted(vec![payer, other, dead]));
+        // A changed account key is loaded again; the implicit lock doesn't matter here.
+        assert_eq!(
+            prefetched([true, false, false, false, true], 4),
+            sorted(vec![other, dead])
+        );
+        // Only account keys.
+        assert_eq!(prefetched([false; 5], 2), sorted(vec![payer, other]));
+        // Mismatched lengths: nothing.
+        assert!(prefetch_set(&lock_set, &[false; 4], 4, &inputs).is_empty());
+        assert!(prefetch_set(&lock_set, &[false; 5], 6, &inputs).is_empty());
     }
 
     #[test]
