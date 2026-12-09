@@ -31,7 +31,11 @@
 //! the real execution would have exactly the same inputs; the bank re-checks
 //! age, status cache and nonce at commit
 //! (`Bank::commit_speculatively_executed_transactions`). This changes what is
-//! committed, so any hole in that proof would change the bank hash.
+//! committed, so any hole in that proof would change the bank hash. The proof
+//! also covers the program data of every LoaderV3 program among the account
+//! keys, which the SVM loads implicitly and which may be outside the lock set:
+//! by its program's version, plus its contents for a commit by value (see
+//! [`commit_decision`]).
 //!
 //! Prefetch (replay pipeline, `AGAVE_REPLAY_PIPELINE=1`): when an early result
 //! is not committed, the real execution takes from it the accounts proven
@@ -65,6 +69,7 @@ use {
             enable_committed_effects_capture, is_speculation_candidate, loaded_inputs_unchanged,
             program_inputs, set_committed_effects_wanted, start_loaded_inputs_capture,
             take_committed_effects, take_loaded_inputs, transaction_effects,
+            upgradeable_program_data,
         },
     },
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
@@ -433,15 +438,29 @@ pub(crate) enum CommitBy {
 /// its transaction, which must produce exactly the same state:
 /// - `changed[i]`: whether `lock_set[i]` changed version since the early
 ///   execution read it; `lock_set` is the account keys (the first
-///   `account_keys_len`) then the implicit read locks;
+///   `account_keys_len`) then the implicit read locks; the implicit read locks
+///   must all be unchanged by version;
 /// - `program_inputs`: the loaded accounts that are executable or owned by a
 ///   loader. A program's code can change without the program account
-///   changing (an upgrade rewrites program data, which is not a loaded input,
-///   and the implicit read locks can be empty), but every such change bumps
-///   the program's version (see `version_bump_set`). So these, and the
-///   implicit read locks, must be unchanged by version, never by value;
-/// - `inputs_unchanged`: whether every loaded account still has the loaded
-///   contents (called last, it loads accounts).
+///   changing (an upgrade rewrites program data), but every such change bumps
+///   the program's version (see `version_bump_set`). So a program input in the
+///   lock set must be unchanged by version, never merely by value;
+/// - `program_data`: `(program data, program)` for every upgradeable program
+///   among the loaded inputs (see `upgradeable_program_data`), called only if
+///   a program input is outside the lock set. The SVM loads the program data
+///   of every LoaderV3 program among the account keys, and under
+///   `loaderv3_programdata_size_floor` replay loads no implicit read locks, so
+///   it is outside the lock set. Such a program input is accepted only if it
+///   is the program data of a program that is an account key unchanged by
+///   version: every change to the program's code since the early execution
+///   bumped the program, and from this decision to the commit this
+///   transaction read-locks the program, which the loader instructions that
+///   change its code or its program data's length require writable (the
+///   loader invariants in `version_bump_set`). Any other program input
+///   outside the lock set is refused;
+/// - `inputs_unchanged`: whether every loaded account, program data
+///   included, still has the loaded contents (called last, it loads
+///   accounts).
 ///
 /// The caller also checks that the result was produced on the same bank; the
 /// bank re-checks age, status cache and nonce at commit.
@@ -450,6 +469,7 @@ pub(crate) fn commit_decision(
     changed: &[bool],
     account_keys_len: usize,
     program_inputs: &[Pubkey],
+    program_data: impl FnOnce() -> Vec<(Pubkey, Pubkey)>,
     inputs_unchanged: impl FnOnce() -> bool,
 ) -> Option<CommitBy> {
     if lock_set.len() != changed.len() || account_keys_len > lock_set.len() {
@@ -461,14 +481,32 @@ pub(crate) fn commit_decision(
     if changed[account_keys_len..].iter().any(|changed| *changed) {
         return None;
     }
-    let program_unchanged = |program: &Pubkey| {
-        lock_set
+    let unchanged_in = |locks: &[Pubkey], address: &Pubkey| {
+        locks
             .iter()
-            .position(|address| address == program)
+            .position(|locked| locked == address)
             .is_some_and(|index| !changed[index])
     };
-    if !program_inputs.iter().all(program_unchanged) {
-        return None;
+    let mut outside = Vec::new();
+    for program in program_inputs {
+        if lock_set.contains(program) {
+            if !unchanged_in(lock_set, program) {
+                return None;
+            }
+        } else {
+            outside.push(program);
+        }
+    }
+    if !outside.is_empty() {
+        let program_data = program_data();
+        let covered = |input: &&Pubkey| {
+            program_data.iter().any(|(data, program)| {
+                data == *input && unchanged_in(&lock_set[..account_keys_len], program)
+            })
+        };
+        if !outside.iter().all(covered) {
+            return None;
+        }
     }
     inputs_unchanged().then_some(CommitBy::Value)
 }
@@ -1032,6 +1070,7 @@ impl HandlerSpeculation {
             changed,
             result.account_keys_len,
             &programs,
+            || inputs.map(upgradeable_program_data).unwrap_or_default(),
             || inputs.is_some_and(|inputs| loaded_inputs_unchanged(bank, inputs)),
         )?;
         result.output.take().map(|(output, _)| (output, by))
@@ -1424,8 +1463,10 @@ mod tests {
         let [payer, other, program, programdata] = [0; 4].map(|_| Pubkey::new_unique());
         // Account keys, then one implicit read lock.
         let lock_set = [payer, other, program, programdata];
+        // Every program input is in the lock set: the program data mapping is never needed.
+        let unused = || -> Vec<(Pubkey, Pubkey)> { panic!("program data mapping not needed") };
         let decide = |changed: [bool; 4], programs: &[Pubkey], same_values: bool| {
-            commit_decision(&lock_set, &changed, 3, programs, || same_values)
+            commit_decision(&lock_set, &changed, 3, programs, unused, || same_values)
         };
         // Nothing changed: by version, whatever the values.
         assert_eq!(
@@ -1442,15 +1483,115 @@ mod tests {
         assert_eq!(decide([false, false, true, false], &[program], true), None);
         // An implicit read lock (program data) changed: never.
         assert_eq!(decide([false, false, false, true], &[program], true), None);
-        // A program input missing from the lock set: never by value.
-        assert_eq!(
-            decide([true, false, false, false], &[Pubkey::new_unique()], true),
-            None
-        );
         // Inconsistent lengths: never.
         assert_eq!(
-            commit_decision(&lock_set, &[false; 3], 3, &[], || true),
+            commit_decision(&lock_set, &[false; 3], 3, &[], unused, || true),
             None
+        );
+    }
+
+    /// Program data outside the lock set (no implicit read locks under
+    /// `loaderv3_programdata_size_floor`): covered by its program's version, plus the values.
+    #[test]
+    fn test_commit_decision_program_data_outside_lock_set() {
+        let [payer, other, program, programdata, implicit_only] =
+            [0; 5].map(|_| Pubkey::new_unique());
+        // Account keys only.
+        let lock_set = [payer, other, program];
+        let mapping = vec![(programdata, program)];
+        let decide = |changed: [bool; 3],
+                      programs: &[Pubkey],
+                      program_data: Vec<(Pubkey, Pubkey)>,
+                      same_values: bool| {
+            commit_decision(
+                &lock_set,
+                &changed,
+                3,
+                programs,
+                || program_data,
+                || same_values,
+            )
+        };
+        let programs = [program, programdata];
+        // A non-program account changed; the program, which the program data belongs to, didn't:
+        // by value, if the values (program data included) are the same.
+        assert_eq!(
+            decide([true, false, false], &programs, mapping.clone(), true),
+            Some(CommitBy::Value)
+        );
+        assert_eq!(
+            decide([true, false, false], &programs, mapping.clone(), false),
+            None
+        );
+        // The program changed version (e.g. upgraded): never. Also when the program data is the
+        // only program input, so that the program data rule itself must refuse it.
+        assert_eq!(
+            decide([true, false, true], &programs, mapping.clone(), true),
+            None
+        );
+        assert_eq!(
+            decide([true, false, true], &[programdata], mapping.clone(), true),
+            None
+        );
+        assert_eq!(
+            decide([true, false, false], &[programdata], mapping.clone(), true),
+            Some(CommitBy::Value)
+        );
+        // Program data with no known program: never.
+        assert_eq!(decide([true, false, false], &programs, vec![], true), None);
+        assert_eq!(
+            decide(
+                [true, false, false],
+                &programs,
+                vec![(Pubkey::new_unique(), program)],
+                true
+            ),
+            None
+        );
+        // Its program isn't an account key: never, even if it is in the lock set as an implicit
+        // read lock.
+        assert_eq!(
+            decide(
+                [true, false, false],
+                &programs,
+                vec![(programdata, Pubkey::new_unique())],
+                true
+            ),
+            None
+        );
+        let with_implicit = [payer, other, program, implicit_only];
+        assert_eq!(
+            commit_decision(
+                &with_implicit,
+                &[true, false, false, false],
+                3,
+                &[implicit_only, programdata],
+                || vec![(programdata, implicit_only)],
+                || true,
+            ),
+            None
+        );
+        // Any other program input outside the lock set: never.
+        assert_eq!(
+            decide(
+                [true, false, false],
+                &[program, programdata, Pubkey::new_unique()],
+                mapping.clone(),
+                true
+            ),
+            None
+        );
+        // Nothing changed: by version, without the mapping.
+        assert_eq!(
+            commit_decision(
+                &lock_set,
+                &[false; 3],
+                3,
+                &programs,
+                || -> Vec<(Pubkey, Pubkey)> { panic!("program data mapping not needed") },
+                || false,
+            ),
+            Some(CommitBy::Version)
         );
     }
 
