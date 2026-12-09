@@ -1754,15 +1754,17 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
     }
 
     /// Dispatches the tasks unblocked by `executed_task` before checking its cost, so the check
-    /// overlaps with their execution.
+    /// overlaps with their execution. `on_unblocked` sees each of them before it is dispatched.
     fn dispatch_unblocked_then_check_block_cost_limits(
         state_machine: &mut SchedulingStateMachine,
         runnable_task_sender: &chained_channel::ChainedChannelSender<Task, SchedulingContext>,
         executed_task: &ExecutedTask,
         bank: &Bank,
+        mut on_unblocked: impl FnMut(&Task),
     ) -> Result<()> {
         let tracked_cost = executed_task.result.clone()?;
         while let Some(task) = state_machine.schedule_next_unblocked_task() {
+            on_unblocked(&task);
             runnable_task_sender.send_payload(task).unwrap();
         }
         check_block_cost_limits(
@@ -2058,6 +2060,15 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                                         &runnable_task_sender,
                                         &executed_task,
                                         &session_bank,
+                                        // Shadow replay (metrics only): when its blockers are
+                                        // done.
+                                        |task| {
+                                            if let Some(speculation) =
+                                                scheduler_speculation.as_mut()
+                                            {
+                                                speculation.on_unblocked(task);
+                                            }
+                                        },
                                     );
 
                                 if Self::abort_or_accumulate_result(
