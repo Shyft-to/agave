@@ -1037,7 +1037,7 @@ mod tests {
         crate::{
             genesis_utils::{
                 GenesisConfigInfo, ValidatorVoteKeypairs, create_genesis_config,
-                create_genesis_config_with_leader, create_genesis_config_with_vote_accounts,
+                create_genesis_config_with_leader, create_genesis_config_with_tower_vote_accounts,
             },
             transaction_batch::OwnedOrBorrowed,
             vote_sender_types::ReplayVoteMessage,
@@ -1054,6 +1054,7 @@ mod tests {
         solana_instruction::{AccountMeta, Instruction},
         solana_keypair::Keypair,
         solana_leader_schedule::SlotLeader,
+        solana_message::SimpleAddressLoader,
         solana_native_token::LAMPORTS_PER_SOL,
         solana_pubkey::Pubkey,
         solana_rent::Rent,
@@ -1061,12 +1062,16 @@ mod tests {
         solana_signer::Signer as _,
         solana_system_interface::instruction as system_instruction,
         solana_system_transaction as system_transaction,
-        solana_transaction::Transaction,
+        solana_transaction::{
+            Transaction, sanitized::MessageHash, versioned::VersionedTransaction,
+        },
         solana_transaction_error::TransactionError,
         solana_vote::vote_transaction,
         solana_vote_program::vote_state::TowerSync,
         std::{
-            assert_matches, slice,
+            assert_matches,
+            collections::HashSet,
+            slice,
             time::{Duration, Instant},
         },
         test_case::test_matrix,
@@ -1835,8 +1840,8 @@ mod tests {
     }
 
     /// The hazard the program rule guards against: an upgrade changes what a program does
-    /// without changing the program account, so the invoking transaction's captured inputs
-    /// still match by value. Only the program's version (bumped by the upgrade) tells.
+    /// without changing the program account. The program's version (bumped by the upgrade)
+    /// tells; so does the captured program data.
     #[test_matrix([true, false])]
     fn test_program_upgrade_keeps_inputs_but_bumps_program(programdata_size_floor: bool) {
         let GenesisConfigInfo {
@@ -1913,8 +1918,18 @@ mod tests {
         assert_eq!(committed[0].effects.as_ref().unwrap().status, Ok(()));
         // The upgrade bumps the program's version...
         assert!(committed[0].version_bumps.contains(&program_id));
-        // ...but by value, the invoking transaction's inputs look unchanged...
-        assert!(loaded_inputs_unchanged(&bank, &inputs));
+        // ...and, since v4.5 (where loads are captured through the load callbacks, which the
+        // program loader also uses for the deployment slot), the captured inputs include the
+        // program data, so they no longer match by value either. Without it, they would.
+        let programdata = solana_loader_v3_interface::get_program_data_address(&program_id);
+        assert!(inputs.iter().any(|(address, _)| *address == programdata));
+        assert!(!loaded_inputs_unchanged(&bank, &inputs));
+        let without_programdata: LoadedInputs = inputs
+            .iter()
+            .filter(|(address, _)| *address != programdata)
+            .cloned()
+            .collect();
+        assert!(loaded_inputs_unchanged(&bank, &without_programdata));
         // ...while a real execution now differs from the early one.
         let executed = commit_and_capture(&bank, &tx);
         assert_ne!(executed[0].effects.as_ref(), Some(&speculative));
@@ -2057,7 +2072,8 @@ mod tests {
         assert_matches!(result, Ok(ProcessedTransaction::NoOp(_)));
         let effects = transaction_effects(&tx, result).unwrap();
         assert!(effects.stored.is_empty());
-        assert_eq!(effects.status, Err(TransactionError::AccountNotFound));
+        // Since v4.5, an unfunded fee payer fails with `InvalidAccountForFee`.
+        assert_eq!(effects.status, Err(TransactionError::InvalidAccountForFee));
         let mut expected = vec![unfunded.pubkey(), recipient];
         expected.sort();
         assert_eq!(version_bump_set(&tx, result), expected);
@@ -2305,6 +2321,21 @@ mod tests {
         assert_eq!(committed[0].effects.as_ref(), Some(&speculative));
     }
 
+    /// `RuntimeTransaction::from_transaction_for_tests`, but detecting simple
+    /// votes (which that no longer does since v4.5).
+    fn runtime_tx_detecting_votes(tx: Transaction) -> RuntimeTransaction<SanitizedTransaction> {
+        let mut tx = RuntimeTransaction::try_create(
+            VersionedTransaction::from(tx),
+            MessageHash::Compute,
+            None,
+            SimpleAddressLoader::Disabled,
+            &HashSet::new(),
+        )
+        .unwrap();
+        tx.load_implicit_read_locks();
+        tx
+    }
+
     #[test]
     fn test_is_speculation_candidate() {
         let GenesisConfigInfo {
@@ -2360,8 +2391,8 @@ mod tests {
         // Simple vote transactions.
         let node = Keypair::new();
         let vote = Keypair::new();
-        let vote_tx = RuntimeTransaction::from_transaction_for_tests(
-            solana_vote::vote_transaction::new_vote_transaction(
+        let vote_tx =
+            runtime_tx_detecting_votes(solana_vote::vote_transaction::new_vote_transaction(
                 vec![0],
                 Hash::default(),
                 bank.last_blockhash(),
@@ -2369,8 +2400,7 @@ mod tests {
                 &vote,
                 &vote,
                 None,
-            ),
-        );
+            ));
         assert!(vote_tx.is_simple_vote_transaction());
         assert!(!is_speculation_candidate(&bank, &vote_tx, 400_000));
     }
@@ -2567,7 +2597,7 @@ mod tests {
             genesis_config,
             mint_keypair,
             ..
-        } = create_genesis_config_with_vote_accounts(
+        } = create_genesis_config_with_tower_vote_accounts(
             10 * LAMPORTS_PER_SOL,
             slice::from_ref(&validator_keypairs),
             vec![LAMPORTS_PER_SOL],
@@ -2610,7 +2640,7 @@ mod tests {
                 &[&mint_keypair],
                 bank.last_blockhash(),
             );
-            let txs = [vote, transfer].map(RuntimeTransaction::from_transaction_for_tests);
+            let txs = [vote, transfer].map(runtime_tx_detecting_votes);
             let mut batch = TransactionBatch::new(
                 vec![Ok(()); txs.len()],
                 &bank,
