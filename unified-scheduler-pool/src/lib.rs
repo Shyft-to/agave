@@ -5205,10 +5205,21 @@ mod tests {
         let expected = replay(None);
         assert_matches!(expected.0, Ok(()));
         assert_eq!(expected.1.len(), 6);
-        let deferred_before = REPLAY_DEFERRED_FINISH_US.get_sample_count();
+        // The finishes of this run were deferred: every task's (the failing one's too) ran
+        // after the task was handed back. Set up before the pool is created, so its threads
+        // take part; the tasks form a chain on the mint, hence the order. Dropping the progress
+        // fails unless all six checkpoints were reached. If a task before the last one is not
+        // deferred, this test hangs rather than failing: the next task's handler waits at its
+        // checkpoint while the scheduler waits for it in `DeferredFinishes::wait`.
+        let _progress = sleepless_testing::setup(&[
+            &CheckPoint::BeforeDeferredFinish(0),
+            &CheckPoint::BeforeDeferredFinish(1),
+            &CheckPoint::BeforeDeferredFinish(2),
+            &CheckPoint::BeforeDeferredFinish(3),
+            &CheckPoint::BeforeDeferredFinish(4),
+            &CheckPoint::BeforeDeferredFinish(5),
+        ]);
         assert_eq!(replay(Some(replay_pipeline(false))), expected);
-        // The finishes were deferred (other tests may add more).
-        assert!(REPLAY_DEFERRED_FINISH_US.get_sample_count() >= deferred_before + 6);
     }
 
     #[test]
