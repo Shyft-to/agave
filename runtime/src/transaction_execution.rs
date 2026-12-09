@@ -10,7 +10,7 @@ use {
         vote_sender_types::{ReplayVoteSendType, ReplayVoteSender},
     },
     log::{trace, warn},
-    solana_account::{AccountSharedData, ReadableAccount as _},
+    solana_account::{AccountSharedData, ReadableAccount as _, state_traits::StateMutWincode as _},
     solana_clock::Slot,
     solana_cost_model::{
         cost_model::CostModel,
@@ -18,6 +18,7 @@ use {
         transaction_cost::{TrackedCost, TransactionCost},
     },
     solana_fee_structure::FeeDetails,
+    solana_loader_v3_interface::state::UpgradeableLoaderState,
     solana_measure::measure::Measure,
     solana_pubkey::Pubkey,
     solana_runtime_transaction::transaction_with_meta::{TransactionWithMeta, writable_accounts},
@@ -91,10 +92,12 @@ pub(crate) fn record_committed_accounts<'a>(addresses: impl IntoIterator<Item = 
 /// address and state (`None`: the account did not exist). Sorted by address;
 /// the first load of each address is kept.
 ///
-/// Covers the accounts `TransactionProcessingCallback::inspect_account` sees:
-/// the fee payer, a durable nonce and every account key. Not covered: the
-/// instructions sysvar (built from the message), upgradeable program data and
-/// the program cache, and sysvars read by programs (constant for a bank).
+/// Covers every account the SVM loads from the bank (see `record_loaded_input`):
+/// the fee payer, a durable nonce, every account key, and the program data of
+/// every upgradeable program among the account keys (see
+/// `upgradeable_program_data`). Not covered: the instructions sysvar (built
+/// from the message), the program cache, and sysvars read by programs
+/// (constant for a bank).
 pub type LoadedInputs = Vec<(Pubkey, Option<AccountSharedData>)>;
 
 thread_local! {
@@ -219,9 +222,22 @@ fn is_loader(owner: &Pubkey) -> bool {
 ///   account.
 ///
 /// Only accounts are covered. A validator of speculative results must also
-/// treat as read the program data accounts of invoked upgradeable programs
-/// (read implicitly, without being in the account keys), and must not rely on
-/// this for status cache (`AlreadyProcessed`) checks.
+/// treat as read the program data accounts of the upgradeable programs among
+/// the account keys (loaded implicitly, without being account keys, and
+/// outside the lock set when replay loads no implicit read locks). Shadow
+/// replay accepts one only if its program is an account key unchanged by
+/// version (see `upgradeable_program_data`); a commit by value also requires
+/// its contents unchanged. Between the early execution and the real one, the
+/// program's version covers every change to its code (the invariant above).
+/// From the commit decision to the commit, the transaction read-locks the
+/// program, and a second loader invariant keeps the program data from
+/// changing in a way that matters: every LoaderV3 instruction that changes a
+/// program's code or its program data's length requires the program account
+/// to be writable (today: deploy, Upgrade, Close and ExtendProgram).
+/// SetAuthority and lamport credits change neither, so neither execution nor
+/// the charged loaded size. A new loader instruction (e.g. a migration) must
+/// keep this true too. A validator must not rely on this for status cache
+/// (`AlreadyProcessed`) checks.
 pub fn version_bump_set(
     tx: &impl SVMMessage,
     processing_result: &TransactionProcessingResult,
@@ -597,9 +613,11 @@ pub fn loaded_inputs_unchanged(bank: &Bank, inputs: &LoadedInputs) -> bool {
 
 /// The addresses in `inputs` whose program cache state may change without
 /// their own contents changing: executable accounts and accounts owned by a
-/// loader (e.g. an upgrade only rewrites program data, which is not an input).
-/// A speculative result may only be committed if these are unchanged by
-/// version (see `version_bump_set`), never merely by value.
+/// loader (e.g. an upgrade rewrites the program data, not the program
+/// account). A speculative result may only be committed if these are
+/// unchanged by version (see `version_bump_set`), never merely by value; a
+/// program data account outside the lock set is covered by its program's
+/// version instead (see `upgradeable_program_data`).
 pub fn program_inputs(inputs: &LoadedInputs) -> Vec<Pubkey> {
     inputs
         .iter()
@@ -609,6 +627,36 @@ pub fn program_inputs(inputs: &LoadedInputs) -> Vec<Pubkey> {
                 .is_some_and(|account| account.executable() || is_loader(account.owner()))
         })
         .map(|(address, _)| *address)
+        .collect()
+}
+
+/// For every upgradeable (LoaderV3) program account in `inputs`, its program
+/// data address, read from the program account's state as loaded:
+/// `(program data, program)`.
+///
+/// The SVM loads the program data of every LoaderV3 program among a
+/// transaction's account keys through the same load callbacks that capture
+/// inputs, so it is captured too. Under `loaderv3_programdata_size_floor`
+/// replay loads no implicit read locks, so it is outside the transaction's
+/// lock set. Shadow replay covers such a program data account by its program's
+/// version (see `version_bump_set`), and a commit by value also compares its
+/// contents. Accounts that aren't LoaderV3 `Program` accounts, or don't decode
+/// as one, map to nothing.
+pub fn upgradeable_program_data(inputs: &LoadedInputs) -> Vec<(Pubkey, Pubkey)> {
+    inputs
+        .iter()
+        .filter_map(|(address, account)| {
+            let account = account.as_ref()?;
+            if !bpf_loader_upgradeable::check_id(account.owner()) {
+                return None;
+            }
+            match account.state() {
+                Ok(UpgradeableLoaderState::Program {
+                    programdata_address,
+                }) => Some((programdata_address, *address)),
+                _ => None,
+            }
+        })
         .collect()
 }
 
@@ -1933,6 +1981,106 @@ mod tests {
         // ...while a real execution now differs from the early one.
         let executed = commit_and_capture(&bank, &tx);
         assert_ne!(executed[0].effects.as_ref(), Some(&speculative));
+    }
+
+    /// Only upgradeable program accounts map, to the program data address in their state; and
+    /// with `loaderv3_programdata_size_floor` active, an early run captures the program data of
+    /// the program it invokes, while replay leaves it outside the transaction's lock set.
+    #[test]
+    fn test_upgradeable_program_data() {
+        use solana_runtime_transaction::transaction_meta::TransactionMeta as _;
+
+        let GenesisConfigInfo {
+            mut genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10 * LAMPORTS_PER_SOL);
+        for feature_id in [
+            agave_feature_set::disable_sbpf_v0_execution::id(),
+            agave_feature_set::reenable_sbpf_v0_execution::id(),
+            agave_feature_set::disable_sbpf_v0_v1_v2_deployment::id(),
+        ] {
+            genesis_config.accounts.remove(&feature_id);
+        }
+        let (root_bank, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let elf = include_bytes!("../../programs/bpf_loader/test_elfs/out/noop_aligned.so");
+        let authority = Keypair::new();
+        let program_id = crate::loader_utils::create_program_with_elf(
+            &root_bank,
+            &bpf_loader_upgradeable::id(),
+            &authority.pubkey(),
+            elf,
+        );
+        root_bank.fill_bank_with_ticks_for_tests();
+        let bank =
+            Bank::new_from_parent_with_bank_forks(&bank_forks, root_bank, SlotLeader::default(), 1);
+        assert!(bank.feature_set.snapshot().loaderv3_programdata_size_floor);
+        let programdata = solana_loader_v3_interface::get_program_data_address(&program_id);
+        let buffer = crate::loader_utils::create_buffer_with_elf(&bank, &authority.pubkey(), elf);
+
+        // Each kind of account as captured: only the program maps.
+        let undecodable = AccountSharedData::from(Account {
+            lamports: 1,
+            data: vec![9; 40],
+            owner: bpf_loader_upgradeable::id(),
+            executable: false,
+            rent_epoch: 0,
+        });
+        let system_program = solana_sdk_ids::system_program::id();
+        let mut inputs: LoadedInputs = vec![
+            (program_id, bank.get_account(&program_id)),
+            (programdata, bank.get_account(&programdata)),
+            (buffer, bank.get_account(&buffer)),
+            (
+                mint_keypair.pubkey(),
+                bank.get_account(&mint_keypair.pubkey()),
+            ),
+            (system_program, bank.get_account(&system_program)),
+            (Pubkey::new_unique(), None),
+            (Pubkey::new_unique(), Some(undecodable)),
+        ];
+        inputs.sort_by_key(|(address, _)| *address);
+        assert!(bank.get_account(&program_id).is_some());
+        assert!(bank.get_account(&programdata).is_some());
+        assert_eq!(
+            upgradeable_program_data(&inputs),
+            vec![(programdata, program_id)]
+        );
+
+        let invoker = Keypair::new();
+        bank.transfer(LAMPORTS_PER_SOL, &mint_keypair, &invoker.pubkey())
+            .unwrap();
+        let invoke = |data: u8| {
+            Transaction::new_signed_with_payer(
+                &[Instruction::new_with_bytes(program_id, &[data], vec![])],
+                Some(&invoker.pubkey()),
+                &[&invoker],
+                bank.last_blockhash(),
+            )
+        };
+        // Get the program into the program cache.
+        let warmup = RuntimeTransaction::from_transaction_for_tests(invoke(0));
+        assert_eq!(commit_and_capture(&bank, &warmup).len(), 1);
+        // As replay builds it, the invoke has no implicit read locks: the program data is in
+        // neither its account keys nor its lock set.
+        let replayed = bank.replay_transaction_for_tests(invoke(1)).unwrap();
+        assert!(replayed.implicit_read_locks().is_empty());
+        assert!(replayed.account_keys().iter().any(|key| *key == program_id));
+        let keys: Vec<Pubkey> = replayed.account_keys().iter().copied().collect();
+        assert!(!keys.contains(&programdata));
+        // Its early run captures the program data, and the mapping ties it to the program key.
+        let early = RuntimeTransaction::from_transaction_for_tests(invoke(1));
+        start_loaded_inputs_capture();
+        let output = speculate(&bank, &early);
+        assert_eq!(output.processing_results[0].flattened_result(), Ok(()));
+        let captured = take_loaded_inputs().unwrap();
+        assert!(
+            captured
+                .iter()
+                .any(|(address, account)| *address == programdata && account.is_some())
+        );
+        assert!(program_inputs(&captured).contains(&programdata));
+        assert!(upgradeable_program_data(&captured).contains(&(programdata, program_id)));
     }
 
     #[test]

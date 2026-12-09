@@ -5918,6 +5918,136 @@ mod tests {
         assert_eq!(replay(true), expected);
     }
 
+    /// An upgradeable program's invoke, stale by version (a write lock it shares was bumped) but
+    /// unchanged by value, is committed by value. Its early run captures the program's program
+    /// data: with `loaderv3_programdata_size_floor` active, replay loads no implicit read locks,
+    /// so that program data is outside the lock set and is covered by the program's version;
+    /// without it, it is an implicit read lock, unchanged by version.
+    #[test_case(true; "programdata_size_floor")]
+    #[test_case(false; "implicit_read_locks")]
+    fn test_shadow_replay_commit_by_value_with_upgradeable_program(programdata_size_floor: bool) {
+        agave_logger::setup();
+
+        let loader: Pubkey = "BPFLoaderUpgradeab1e11111111111111111111111"
+            .parse()
+            .unwrap();
+        let elf = include_bytes!("../../programs/bpf_loader/test_elfs/out/sbpfv3_return_ok.so");
+        let GenesisConfigInfo {
+            mut genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(100_000_000_000);
+        if !programdata_size_floor {
+            // agave_feature_set::loaderv3_programdata_size_floor::id()
+            let feature: Pubkey = "8whkDenELnfwYLirBc4Wb4H2Z1z5K7tiykpdxJS7cWg1"
+                .parse()
+                .unwrap();
+            assert!(genesis_config.accounts.remove(&feature).is_some());
+        }
+        let mint = address_of(&mint_keypair);
+        let invoker_keypair = Keypair::new();
+        let invoker = address_of(&invoker_keypair);
+        let shared = Pubkey::new_unique();
+        // A deployed program, put in genesis so that both replays below start from the same state.
+        let (program, programdata) = {
+            let throwaway = Bank::new_for_tests(&genesis_config);
+            let program = solana_runtime::loader_utils::create_program_with_elf(
+                &throwaway, &loader, &mint, elf,
+            );
+            let account = throwaway.get_account(&program).unwrap();
+            genesis_config.accounts.insert(program, account.into());
+            // UpgradeableLoaderState::Program: a u32 tag, then the programdata address.
+            let programdata =
+                Pubkey::try_from(&genesis_config.accounts[&program].data[4..36]).unwrap();
+            let account = throwaway.get_account(&programdata).unwrap();
+            genesis_config.accounts.insert(programdata, account.into());
+            (program, programdata)
+        };
+        // tx0: a transfer from the mint that fails (more than it has), with `shared` write-locked
+        // (inserted before the read-only program id). It changes nothing, but a failed
+        // transaction bumps the versions of all its write locks.
+        let tx0 = {
+            let mut tx = system_transaction::transfer(
+                &mint_keypair,
+                &Pubkey::new_unique(),
+                1_000_000_000_000,
+                genesis_config.hash(),
+            );
+            let program_index = tx.message.account_keys.len().checked_sub(1).unwrap();
+            tx.message.account_keys.insert(program_index, shared);
+            for instruction in &mut tx.message.instructions {
+                instruction.program_id_index = instruction.program_id_index.checked_add(1).unwrap();
+            }
+            tx
+        };
+        // An invoke of the program by `invoker`, with `shared` writable (a template transfer,
+        // rewritten; replay doesn't verify the signature). Distinct data per `n`: the status
+        // cache rejects a message it has seen.
+        let invoke = |n: u8| {
+            let mut tx = system_transaction::transfer(
+                &invoker_keypair,
+                &Pubkey::default(),
+                u64::from(n),
+                genesis_config.hash(),
+            );
+            tx.message.account_keys = vec![invoker, shared, program];
+            tx.message.header.num_readonly_unsigned_accounts = 1;
+            tx.message.instructions[0].program_id_index = 2;
+            tx.message.instructions[0].accounts = vec![];
+            tx.message.instructions[0].data = vec![n];
+            tx
+        };
+
+        // tx0 and tx1 both write-lock `shared`, so tx1 waits for tx0 and is executed early.
+        let replay = |commit_mode: bool| {
+            let (root, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+            root.transfer(1_000_000_000, &mint_keypair, &invoker)
+                .unwrap();
+            // Fixed tick hashes keep every run's bank hash identical.
+            while !root.is_complete() {
+                root.register_tick_for_test(&Hash::new_from_array([1; 32]));
+            }
+            let bank =
+                Bank::new_from_parent_with_bank_forks(&bank_forks, root, SlotLeader::default(), 1);
+            // Loads the program into the cache, so the early run isn't a cache miss.
+            assert_eq!(bank.process_transaction(&invoke(1)), Ok(()));
+            // Built as replay builds them: implicit read locks only without the feature. With
+            // it, the program data is outside tx1's lock set (neither an account key nor an
+            // implicit read lock), so only the new program data rule can accept it.
+            let txs =
+                [tx0.clone(), invoke(2)].map(|tx| bank.replay_transaction_for_tests(tx).unwrap());
+            // No lookup tables: the static account keys are all of them.
+            assert!(!txs[1].static_account_keys().contains(&programdata));
+            assert_eq!(
+                txs[1].implicit_read_locks().contains(&programdata),
+                !programdata_size_floor
+            );
+            let result = if commit_mode {
+                let [tx0, tx1] = txs;
+                let (result, speculation) = shadow_replay_pair(bank.clone(), tx0, tx1, true, None);
+                let count = |event| speculation.count(event);
+                assert_eq!(count(speculation::Event::CommittedByValue), 1);
+                for event in [
+                    speculation::Event::CommittedByVersion,
+                    speculation::Event::CommitFallback,
+                    speculation::Event::InputsUnavailable,
+                ] {
+                    assert_eq!(count(event), 0, "{event:?}");
+                }
+                result
+            } else {
+                plain_replay(&bank, txs.into(), None)
+            };
+            let invoke_status = bank.get_signature_status(&invoke(2).signatures[0]);
+            bank.freeze();
+            (result, invoke_status, bank.hash())
+        };
+        let expected = replay(false);
+        assert_matches!(expected.0, Ok(()));
+        assert_matches!(expected.1, Some(Ok(())));
+        assert_eq!(replay(true), expected);
+    }
+
     #[test]
     fn test_shadow_replay_commit_duplicate_falls_back() {
         agave_logger::setup();
