@@ -35,7 +35,7 @@ use {
     solana_runtime::bank_forks::{BankForks, SharableBanks},
     std::{
         borrow::Cow,
-        collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+        collections::{BTreeMap, BTreeSet, HashMap, VecDeque, hash_map},
         net::UdpSocket,
         ops::Range,
         sync::{
@@ -175,6 +175,10 @@ impl ShredOrigin {
     }
 }
 
+/// A cached data shred: its payload, its origin and, while a recovered shred's
+/// turbine copy has not been seen, when it was accepted.
+type CachedShred = (shred::Payload, ShredOrigin, Option<Instant>);
+
 /// A small, bounded, in-memory cache of recently-accepted data shred payloads,
 /// keyed by `(slot, index)`. A data set's shreds usually arrive across several
 /// `run_insert` calls, so this lets the call that completes a data set decode
@@ -189,7 +193,10 @@ struct ShredPayloadCache {
     /// per-slot shred counts.
     slots: VecDeque<Slot>,
     max_slots: usize,
-    payloads: HashMap<Slot, HashMap<u32, (shred::Payload, ShredOrigin)>>,
+    /// Each payload with its origin and, for one rebuilt by erasure recovery
+    /// whose turbine copy has not been seen yet, when it was accepted (for
+    /// `agave_recovered_data_shreds_total`/`agave_recovered_data_shred_late_us`).
+    payloads: HashMap<Slot, HashMap<u32, CachedShred>>,
     /// Partial data-set replay state per cached slot; `None` when
     /// `AGAVE_PARTIAL_DATA_SET_REPLAY` is off.
     partial: Option<HashMap<Slot, PartialSlotState>>,
@@ -230,7 +237,14 @@ impl ShredPayloadCache {
         self.partial.is_some()
     }
 
-    fn insert(&mut self, slot: Slot, index: u32, payload: shred::Payload, origin: ShredOrigin) {
+    fn insert(
+        &mut self,
+        slot: Slot,
+        index: u32,
+        payload: shred::Payload,
+        origin: ShredOrigin,
+        accepted_at: Instant,
+    ) {
         if !self.payloads.contains_key(&slot) {
             self.slots.push_back(slot);
             self.payloads.insert(slot, HashMap::new());
@@ -249,10 +263,24 @@ impl ShredPayloadCache {
         {
             partial.entry(slot).or_default().data_set_ends.insert(index);
         }
-        self.payloads
-            .get_mut(&slot)
-            .unwrap()
-            .insert(index, (payload, origin));
+        self.payloads.get_mut(&slot).unwrap().insert(
+            index,
+            (
+                payload,
+                origin,
+                (origin == ShredOrigin::Recovered).then_some(accepted_at),
+            ),
+        );
+    }
+
+    /// The cached payload at `(slot, index)` and when it was accepted, if it
+    /// was rebuilt by erasure recovery and its turbine copy has not been taken
+    /// yet: each recovered shred's later arrival is counted once.
+    fn take_recovered(&mut self, slot: Slot, index: u32) -> Option<(&shred::Payload, Instant)> {
+        match self.payloads.get_mut(&slot)?.get_mut(&index)? {
+            (payload, ShredOrigin::Recovered, accepted_at) => Some((payload, accepted_at.take()?)),
+            _ => None,
+        }
     }
 
     /// Partial data-set replay for `slot` after an insert call, outside the
@@ -345,7 +373,7 @@ impl ShredPayloadCache {
                 if state.data_set_ends.contains(&index) {
                     break;
                 }
-                let Some((payload, _)) = slot_payloads.get(&index) else {
+                let Some((payload, _, _)) = slot_payloads.get(&index) else {
                     break;
                 };
                 if !entry.decoder.append(payload) {
@@ -396,7 +424,7 @@ impl ShredPayloadCache {
         let payloads = indices
             .clone()
             .map(|index| {
-                let (payload, shred_origin) = slot_payloads.get(&index)?;
+                let (payload, shred_origin, _) = slot_payloads.get(&index)?;
                 origin = origin.max(*shred_origin);
                 Some(payload.clone())
             })
@@ -474,11 +502,61 @@ where
     // first copy it processes and rejects the second as already present.
     let mut received_data_shreds: HashMap<(Slot, u32), /*is_repaired:*/ bool> =
         HashMap::with_capacity(shreds.len());
-    for (shred, repair, block_location, _merkle_root) in &shreds {
+    // Metrics: received shreds by source and type ([turbine, repair] x [data, code]), and
+    // turbine data shreds for an index this node already rebuilt by erasure recovery (checked
+    // against the cache as it was before this call's insert): late copies (same Merkle root)
+    // and other versions.
+    let mut received_counts = [[0u64; 2]; 2];
+    let (mut arrived_later, mut arrived_conflicting) = (0u64, 0u64);
+    for (shred, repair, block_location, merkle_root) in &shreds {
+        let turbine = !*repair && *block_location == BlockLocation::Original;
+        received_counts[usize::from(!turbine)][usize::from(!shred.is_data())] += 1;
         if *block_location == BlockLocation::Original && shred.is_data() {
-            received_data_shreds
-                .entry((shred.slot(), shred.index()))
-                .or_insert(*repair);
+            let key = (shred.slot(), shred.index());
+            if let hash_map::Entry::Vacant(entry) = received_data_shreds.entry(key) {
+                entry.insert(*repair);
+                // Only a turbine copy takes the recovered shred's marker (a repair copy must not).
+                if turbine
+                    && let Some((payload, recovered_at)) =
+                        shred_payload_cache.take_recovered(key.0, key.1)
+                {
+                    if merkle_root.is_some()
+                        && shred::wire::get_merkle_root(payload) == *merkle_root
+                    {
+                        arrived_later += 1;
+                        solana_metrics::pipeline_metrics::RECOVERED_DATA_SHRED_LATE_US.observe(
+                            batch_received
+                                .saturating_duration_since(recovered_at)
+                                .as_micros() as f64,
+                        );
+                    } else {
+                        arrived_conflicting += 1;
+                    }
+                }
+            }
+        }
+    }
+    {
+        let received_total = &solana_metrics::pipeline_metrics::WINDOW_SHREDS_RECEIVED_TOTAL;
+        for (source, counts) in ["turbine", "repair"].into_iter().zip(received_counts) {
+            for (shred_type, count) in ["data", "code"].into_iter().zip(counts) {
+                if count > 0 {
+                    received_total
+                        .with_label_values(&[source, shred_type])
+                        .inc_by(count);
+                }
+            }
+        }
+        let recovered_total = &solana_metrics::pipeline_metrics::RECOVERED_DATA_SHREDS_TOTAL;
+        if arrived_later > 0 {
+            recovered_total
+                .with_label_values(&["arrived_later"])
+                .inc_by(arrived_later);
+        }
+        if arrived_conflicting > 0 {
+            recovered_total
+                .with_label_values(&["arrived_conflicting"])
+                .inc_by(arrived_conflicting);
         }
     }
 
@@ -513,15 +591,20 @@ where
     let partial_data_set_replay = shred_payload_cache.partial_data_set_replay();
     let mut partial_accepted: BTreeMap<Slot, Vec<u32>> = BTreeMap::new();
     let mut partial_completed: HashMap<Slot, Vec<u32>> = HashMap::new();
+    let mut recovered_data_shreds = 0u64;
     let mut before_write = |completed: &[CompletedDataSetInfo],
                             accepted: &[(Slot, u32, shred::Payload)]| {
+        let accepted_at = Instant::now();
         for (slot, index, payload) in accepted {
             let origin = match received_data_shreds.get(&(*slot, *index)) {
                 Some(false) => ShredOrigin::Turbine,
                 Some(true) => ShredOrigin::Repair,
-                None => ShredOrigin::Recovered,
+                None => {
+                    recovered_data_shreds += 1;
+                    ShredOrigin::Recovered
+                }
             };
-            shred_payload_cache.insert(*slot, *index, payload.clone(), origin);
+            shred_payload_cache.insert(*slot, *index, payload.clone(), origin, accepted_at);
             if partial_data_set_replay {
                 partial_accepted.entry(*slot).or_default().push(*index);
             }
@@ -582,6 +665,11 @@ where
         metrics,
         Some(&mut before_write),
     )?;
+    if recovered_data_shreds > 0 {
+        solana_metrics::pipeline_metrics::RECOVERED_DATA_SHREDS_TOTAL
+            .with_label_values(&["recovered"])
+            .inc_by(recovered_data_shreds);
+    }
 
     for (slot, accepted) in &partial_accepted {
         // Tags the chunks with the slot's current version; replay only takes
@@ -978,9 +1066,11 @@ mod test {
     fn test_shred_payload_cache_data_set_origin() {
         let mut cache = ShredPayloadCache::new(2, false);
         let payload = |byte: u8| shred::Payload::from(vec![byte]);
-        cache.insert(5, 0, payload(0), ShredOrigin::Turbine);
-        cache.insert(5, 1, payload(1), ShredOrigin::Repair);
-        cache.insert(5, 2, payload(2), ShredOrigin::Turbine);
+        let now = Instant::now();
+        cache.insert(5, 0, payload(0), ShredOrigin::Turbine, now);
+        cache.insert(5, 1, payload(1), ShredOrigin::Repair, now);
+        cache.insert(5, 2, payload(2), ShredOrigin::Turbine, now);
+        assert!(cache.take_recovered(5, 0).is_none());
 
         let (payloads, origin) = cache.get_contiguous(5, &(0..3)).unwrap();
         assert_eq!(payloads.len(), 3);
@@ -990,7 +1080,12 @@ mod test {
             ShredOrigin::Turbine
         );
 
-        cache.insert(5, 3, payload(3), ShredOrigin::Recovered);
+        cache.insert(5, 3, payload(3), ShredOrigin::Recovered, now);
+        assert!(cache.take_recovered(6, 3).is_none());
+        assert_eq!(cache.take_recovered(5, 3), Some((&payload(3), now)));
+        // Taken once only; the shred stays cached as recovered.
+        assert!(cache.take_recovered(5, 3).is_none());
+        assert_eq!(cache.payloads[&5][&3].1, ShredOrigin::Recovered);
         assert_eq!(
             cache.get_contiguous(5, &(1..4)).unwrap().1,
             ShredOrigin::Recovered
@@ -1076,6 +1171,76 @@ mod test {
         }
         // The slot's data set completed in this call and went to replay.
         assert!(live_replay_receiver.try_iter().count() > 0);
+    }
+
+    #[test]
+    fn test_run_insert_counts_data_shred_arriving_after_recovery() {
+        use solana_metrics::pipeline_metrics::{
+            RECOVERED_DATA_SHRED_LATE_US, RECOVERED_DATA_SHREDS_TOTAL,
+        };
+
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        let genesis_config = create_genesis_config(10_000).genesis_config;
+        let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis_config));
+        let (slot, parent) = (1, 0);
+        let (data_shreds, coding_shreds) = Shredder::new(slot, parent, 0, 0)
+            .unwrap()
+            .entries_to_merkle_shreds_for_tests(
+                &Keypair::new(),
+                &create_ticks(10, 0, Hash::default()),
+                true, // is_last_in_slot
+                Hash::new_from_array(rand::rng().random()),
+                0, // next_shred_index
+                0, // next_code_index
+                &mut ProcessShredsStats::default(),
+            );
+        let late = &data_shreds[0];
+        let (live_replay_sender, _live_replay_receiver) = unbounded();
+        let mut cache = ShredPayloadCache::new(4, false);
+        // Every shred but data shred 0: erasure recovery rebuilds it.
+        let first: Vec<Shred> = data_shreds[1..]
+            .iter()
+            .chain(&coding_shreds)
+            .cloned()
+            .collect();
+        run_insert_for_tests(
+            &blockstore,
+            &bank_forks,
+            &first,
+            &mut cache,
+            &live_replay_sender,
+        );
+        let (recovered_payload, origin, accepted_at) = &cache.payloads[&slot][&late.index()];
+        assert_eq!(recovered_payload, late.payload());
+        assert_eq!(*origin, ShredOrigin::Recovered);
+        assert!(accepted_at.is_some());
+
+        // Other tests in this binary can add to these process-wide metrics, never subtract.
+        let arrived_later = || {
+            RECOVERED_DATA_SHREDS_TOTAL
+                .with_label_values(&["arrived_later"])
+                .get()
+        };
+        let (count_before, late_before) = (
+            arrived_later(),
+            RECOVERED_DATA_SHRED_LATE_US.get_sample_count(),
+        );
+        // The turbine copy of data shred 0 arrives after all.
+        run_insert_for_tests(
+            &blockstore,
+            &bank_forks,
+            std::slice::from_ref(late),
+            &mut cache,
+            &live_replay_sender,
+        );
+        assert!(arrived_later() > count_before);
+        assert!(RECOVERED_DATA_SHRED_LATE_US.get_sample_count() > late_before);
+        // The cached shred keeps its origin (the late copy was a duplicate to the blockstore),
+        // and its later arrival was taken, so another copy is not counted again.
+        let (_, origin, accepted_at) = &cache.payloads[&slot][&late.index()];
+        assert_eq!(*origin, ShredOrigin::Recovered);
+        assert!(accepted_at.is_none());
     }
 
     /// Data shreds of one data set for slot 1: six entries of six transfers
