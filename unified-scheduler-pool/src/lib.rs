@@ -32,7 +32,8 @@ use {
     solana_cost_model::transaction_cost::TrackedCost,
     solana_metrics::pipeline_metrics::{
         REPLAY_DEFERRED_FINISH_US, REPLAY_DEFERRED_FINISH_WAIT_US, REPLAY_PIPELINE_ENABLED,
-        REPLAY_PREFETCH_ACCOUNTS_TOTAL, REPLAY_TASK_DURATION_CHILDREN, REPLAY_TASK_PARTS,
+        REPLAY_PREFETCH_ACCOUNTS_TOTAL, REPLAY_SPIN_CHILDREN, REPLAY_SPIN_ENABLED,
+        REPLAY_SPIN_US_CHILDREN, REPLAY_TASK_DURATION_CHILDREN, REPLAY_TASK_PARTS,
         SHADOW_REPLAY_ENABLED,
     },
     solana_pubkey::Pubkey,
@@ -164,6 +165,8 @@ pub struct SchedulerPool<S: SpawnableScheduler<TH>, TH: TaskHandler> {
     shadow_replay: OnceLock<ShadowReplayConfig>,
     // Replay pipeline (`AGAVE_REPLAY_PIPELINE=1`): unset (the default) means off.
     replay_pipeline: OnceLock<ReplayPipelineConfig>,
+    // Spin-before-park (`AGAVE_REPLAY_SPIN=1`): unset (the default) means off.
+    replay_spin: OnceLock<ReplaySpinConfig>,
     _phantom: PhantomData<TH>,
 }
 
@@ -187,6 +190,160 @@ const REPLAY_PIPELINE_VERIFY_ENV: &str = "AGAVE_REPLAY_PIPELINE_VERIFY";
 #[cfg_attr(test, allow(dead_code))]
 fn env_flag(name: &str) -> bool {
     std::env::var(name).is_ok_and(|value| value.trim() == "1")
+}
+
+/// Environment variable enabling spin-before-park ("S2", value `1`), read when
+/// the scheduler pool is created. A waiting scheduler thread, and each of the
+/// first `AGAVE_REPLAY_SPIN_HANDLERS` handler threads, polls its inputs without
+/// parking for up to `AGAVE_REPLAY_SPIN_US` before the normal wait
+/// (`WakeEvent::recv_with`: a short backoff, then a futex park), so a task
+/// handed over within that window is picked up without a wakeup (the clock is
+/// read every 64 polls, so a budget shorter than 64 polls takes 64 polls). The same
+/// polls in the same priority order are used: only how a thread waits changes,
+/// never what it picks. Costs up to that much CPU per wait on each spinning
+/// thread; see `agave_replay_spin_*`.
+#[cfg_attr(test, allow(dead_code))]
+const REPLAY_SPIN_ENV: &str = "AGAVE_REPLAY_SPIN";
+#[cfg_attr(test, allow(dead_code))]
+const REPLAY_SPIN_US_ENV: &str = "AGAVE_REPLAY_SPIN_US";
+#[cfg_attr(test, allow(dead_code))]
+const REPLAY_SPIN_HANDLERS_ENV: &str = "AGAVE_REPLAY_SPIN_HANDLERS";
+const DEFAULT_REPLAY_SPIN_US: u64 = 50;
+const MAX_REPLAY_SPIN_US: u64 = 1_000;
+const DEFAULT_REPLAY_SPIN_HANDLERS: usize = 2;
+const MAX_REPLAY_SPIN_HANDLERS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReplaySpinConfig {
+    /// How long a waiting thread spins before the normal wait.
+    budget: Duration,
+    /// Handler threads that spin: those with index below this.
+    handlers: usize,
+}
+
+impl ReplaySpinConfig {
+    /// From `AGAVE_REPLAY_SPIN_US` (microseconds, clamped to
+    /// `1..=MAX_REPLAY_SPIN_US`) and `AGAVE_REPLAY_SPIN_HANDLERS` (at most
+    /// `MAX_REPLAY_SPIN_HANDLERS`); the defaults if unset or not a number.
+    fn parse(budget_us: Option<&str>, handlers: Option<&str>) -> Self {
+        let budget_us = budget_us
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map_or(DEFAULT_REPLAY_SPIN_US, |us| us.clamp(1, MAX_REPLAY_SPIN_US));
+        let handlers = handlers
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .map_or(DEFAULT_REPLAY_SPIN_HANDLERS, |handlers| {
+                handlers.min(MAX_REPLAY_SPIN_HANDLERS)
+            });
+        Self {
+            budget: Duration::from_micros(budget_us),
+            handlers,
+        }
+    }
+}
+
+/// Index of the scheduler thread in `REPLAY_SPIN_THREADS`.
+const SPIN_THREAD_SCHEDULER: usize = 0;
+/// Index of the handler threads in `REPLAY_SPIN_THREADS`.
+const SPIN_THREAD_HANDLER: usize = 1;
+
+/// One thread's spin-before-park setting and counters. The counters are
+/// thread-local and published to `agave_replay_spin_*` only on an expired spin
+/// (the thread is about to wait anyway) and every `PUBLISH_EVERY_HITS` hits.
+#[derive(Debug)]
+struct Spin {
+    budget: Duration,
+    thread: usize,
+    hits: u64,
+    expired: u64,
+    spin_ns: u64,
+}
+
+impl Spin {
+    const PUBLISH_EVERY_HITS: u64 = 1024;
+    const POLLS_PER_CLOCK_READ: u32 = 64;
+
+    fn new(budget: Duration, thread: usize) -> Self {
+        // Registered here, not on the first publish.
+        LazyLock::force(&REPLAY_SPIN_CHILDREN);
+        LazyLock::force(&REPLAY_SPIN_US_CHILDREN);
+        Self {
+            budget,
+            thread,
+            hits: 0,
+            expired: 0,
+            spin_ns: 0,
+        }
+    }
+
+    fn record(&mut self, hit: bool, spun: Duration) {
+        self.spin_ns = self
+            .spin_ns
+            .saturating_add(u64::try_from(spun.as_nanos()).unwrap_or(u64::MAX));
+        if hit {
+            self.hits = self.hits.saturating_add(1);
+            if self.hits >= Self::PUBLISH_EVERY_HITS {
+                self.publish();
+            }
+        } else {
+            self.expired = self.expired.saturating_add(1);
+            self.publish();
+        }
+    }
+
+    fn publish(&mut self) {
+        let [hits, expired] = &REPLAY_SPIN_CHILDREN[self.thread];
+        hits.inc_by(mem::take(&mut self.hits));
+        expired.inc_by(mem::take(&mut self.expired));
+        REPLAY_SPIN_US_CHILDREN[self.thread].inc_by(self.spin_ns / 1_000);
+        self.spin_ns %= 1_000;
+    }
+}
+
+impl Drop for Spin {
+    /// Publishes what is left when the thread exits (e.g. a retired scheduler).
+    fn drop(&mut self) {
+        self.publish();
+    }
+}
+
+/// Spin-before-park: polls `poll` without parking (and without registering as
+/// a waiter) for up to `spin.budget`. Returns its result as soon as it is not
+/// `Empty` (`Disconnected` becomes `RecvError`), or `None` if the budget ran
+/// out, for the caller to go on to its normal wait. An input already there at
+/// the first poll is returned without reading the clock and is not counted.
+fn spin_poll<T>(
+    spin: &mut Spin,
+    mut poll: impl FnMut() -> std::result::Result<T, TryRecvError>,
+) -> Option<std::result::Result<T, RecvError>> {
+    match poll() {
+        Ok(value) => return Some(Ok(value)),
+        Err(TryRecvError::Disconnected) => return Some(Err(RecvError)),
+        Err(TryRecvError::Empty) => {}
+    }
+    let start = Instant::now();
+    let mut polls = 0u32;
+    loop {
+        std::hint::spin_loop();
+        match poll() {
+            Ok(value) => {
+                spin.record(true, start.elapsed());
+                return Some(Ok(value));
+            }
+            Err(TryRecvError::Disconnected) => {
+                spin.record(true, start.elapsed());
+                return Some(Err(RecvError));
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+        polls = polls.wrapping_add(1);
+        if polls.is_multiple_of(Spin::POLLS_PER_CLOCK_READ) {
+            let spun = start.elapsed();
+            if spun >= spin.budget {
+                spin.record(false, spun);
+                return None;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -603,6 +760,7 @@ where
             conflict_analyzer: ConflictAnalyzer::spawn(),
             shadow_replay: OnceLock::new(),
             replay_pipeline: OnceLock::new(),
+            replay_spin: OnceLock::new(),
             _phantom: PhantomData,
         });
 
@@ -622,6 +780,27 @@ where
                 .set(ReplayPipelineConfig { verify });
         }
         REPLAY_PIPELINE_ENABLED.set(if scheduler_pool.replay_pipeline.get().is_some() {
+            1.0
+        } else {
+            0.0
+        });
+
+        // Tests never read the environment; they enable spinning explicitly.
+        #[cfg(not(test))]
+        if env_flag(REPLAY_SPIN_ENV) {
+            let config = ReplaySpinConfig::parse(
+                std::env::var(REPLAY_SPIN_US_ENV).ok().as_deref(),
+                std::env::var(REPLAY_SPIN_HANDLERS_ENV).ok().as_deref(),
+            );
+            warn!(
+                "replay spin-before-park enabled ({REPLAY_SPIN_ENV}=1): the scheduler thread and \
+                 up to {} handler thread(s) ({REPLAY_SPIN_HANDLERS_ENV}) per scheduler spin up to \
+                 {:?} ({REPLAY_SPIN_US_ENV}) before parking",
+                config.handlers, config.budget,
+            );
+            let _ = scheduler_pool.replay_spin.set(config);
+        }
+        REPLAY_SPIN_ENABLED.set(if scheduler_pool.replay_spin.get().is_some() {
             1.0
         } else {
             0.0
@@ -1147,12 +1326,31 @@ mod chained_channel {
         }
 
         /// Polls the primary channel before the auxiliary, including context switches and disconnects.
+        /// Handler threads call [`Self::recv_spinning`].
+        #[cfg(test)]
         pub(super) fn recv(&mut self) -> std::result::Result<Received<P>, RecvError> {
+            self.recv_spinning(None)
+        }
+
+        /// [`Self::recv`], first spinning on the same polls with `spin` (see [`spin_poll`]).
+        pub(super) fn recv_spinning(
+            &mut self,
+            mut spin: Option<&mut Spin>,
+        ) -> std::result::Result<Received<P>, RecvError> {
             loop {
-                let message = self
-                    .receiver
-                    .wake_event()
-                    .recv_with(|| Self::try_recv_message(&self.receiver, &mut self.aux_receiver))?;
+                // Polls the current receivers: a context switch below replaces them, and the
+                // next iteration spins on the new ones.
+                let spun = spin.as_deref_mut().and_then(|spin| {
+                    spin_poll(spin, || {
+                        Self::try_recv_message(&self.receiver, &mut self.aux_receiver)
+                    })
+                });
+                let message = match spun {
+                    Some(result) => result?,
+                    None => self.receiver.wake_event().recv_with(|| {
+                        Self::try_recv_message(&self.receiver, &mut self.aux_receiver)
+                    })?,
+                };
                 match message {
                     Received::Primary(ChainedChannel(ChainedChannelPrivate::Payload(payload))) => {
                         return Ok(Received::Primary(payload));
@@ -1208,6 +1406,33 @@ mod chained_channel {
             drop(sender);
             // A primary disconnect takes precedence over auxiliary work.
             assert_matches!(receiver.recv(), Err(RecvError));
+        }
+
+        #[test]
+        fn test_recv_spinning_follows_context_switch() {
+            let (mut sender, mut receiver) = unbounded::<usize, _>(0);
+            let mut spin = Spin::new(Duration::from_secs(10), SPIN_THREAD_HANDLER);
+            sender.send_chained_channel(&1, 1).unwrap();
+            sender.send_payload(7).unwrap();
+            // The queued switch is taken, then the payload on the new channel.
+            assert_matches!(
+                receiver.recv_spinning(Some(&mut spin)),
+                Ok(Received::Primary(7))
+            );
+            assert_eq!(*receiver.context(), 1);
+            // Sent on the new generation while the receiver spins on it.
+            let sender_thread = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(1));
+                sender.send_aux_payload(8).unwrap();
+                sender
+            });
+            assert_matches!(
+                receiver.recv_spinning(Some(&mut spin)),
+                Ok(Received::Auxiliary(8))
+            );
+            drop(sender_thread.join().unwrap());
+            // A disconnect is returned, not swallowed.
+            assert_matches!(receiver.recv_spinning(Some(&mut spin)), Err(RecvError));
         }
 
         #[test]
@@ -1550,8 +1775,33 @@ enum SchedulerInput {
     FinishedIdle(HandlerResult),
 }
 
-/// Polls in priority order: blocked-task completions, locally unblocked tasks, new tasks,
-/// then idle-task completions.
+/// One non-blocking poll of the scheduler thread's inputs, in priority order: blocked-task
+/// completions, locally unblocked tasks, new tasks, then idle-task completions.
+fn poll_scheduler_input(
+    finished_blocked: &WakeReceiver<HandlerResult>,
+    has_unblocked_task: bool,
+    new_tasks: &WakeReceiver<NewTaskPayload>,
+    finished_idle: &WakeReceiver<HandlerResult>,
+) -> std::result::Result<SchedulerInput, TryRecvError> {
+    match finished_blocked.try_recv() {
+        Ok(result) => return Ok(SchedulerInput::FinishedBlocked(result)),
+        Err(TryRecvError::Disconnected) => return Err(TryRecvError::Disconnected),
+        Err(TryRecvError::Empty) => {}
+    }
+    // Only this thread mutates the state machine, so this condition cannot change while
+    // waiting and needs no independent wakeup.
+    if has_unblocked_task {
+        return Ok(SchedulerInput::Unblocked);
+    }
+    match new_tasks.try_recv() {
+        Ok(task) => return Ok(SchedulerInput::NewTask(task)),
+        Err(TryRecvError::Disconnected) => return Err(TryRecvError::Disconnected),
+        Err(TryRecvError::Empty) => {}
+    }
+    finished_idle.try_recv().map(SchedulerInput::FinishedIdle)
+}
+
+/// Waits for the next scheduler input, polled as in [`poll_scheduler_input`].
 /// All three receivers must share the same event, consumed only by the scheduler thread.
 fn recv_scheduler_input(
     finished_blocked: &WakeReceiver<HandlerResult>,
@@ -1560,23 +1810,41 @@ fn recv_scheduler_input(
     finished_idle: &WakeReceiver<HandlerResult>,
 ) -> std::result::Result<SchedulerInput, RecvError> {
     new_tasks.wake_event().recv_with(|| {
-        match finished_blocked.try_recv() {
-            Ok(result) => return Ok(SchedulerInput::FinishedBlocked(result)),
-            Err(TryRecvError::Disconnected) => return Err(TryRecvError::Disconnected),
-            Err(TryRecvError::Empty) => {}
-        }
-        // Only this thread mutates the state machine, so this condition cannot change while
-        // waiting and needs no independent wakeup.
-        if has_unblocked_task {
-            return Ok(SchedulerInput::Unblocked);
-        }
-        match new_tasks.try_recv() {
-            Ok(task) => return Ok(SchedulerInput::NewTask(task)),
-            Err(TryRecvError::Disconnected) => return Err(TryRecvError::Disconnected),
-            Err(TryRecvError::Empty) => {}
-        }
-        finished_idle.try_recv().map(SchedulerInput::FinishedIdle)
+        poll_scheduler_input(
+            finished_blocked,
+            has_unblocked_task,
+            new_tasks,
+            finished_idle,
+        )
     })
+}
+
+/// [`recv_scheduler_input`], first spinning on the same polls with `spin` (see [`spin_poll`]).
+fn recv_scheduler_input_spinning(
+    spin: Option<&mut Spin>,
+    finished_blocked: &WakeReceiver<HandlerResult>,
+    has_unblocked_task: bool,
+    new_tasks: &WakeReceiver<NewTaskPayload>,
+    finished_idle: &WakeReceiver<HandlerResult>,
+) -> std::result::Result<SchedulerInput, RecvError> {
+    if let Some(spin) = spin
+        && let Some(result) = spin_poll(spin, || {
+            poll_scheduler_input(
+                finished_blocked,
+                has_unblocked_task,
+                new_tasks,
+                finished_idle,
+            )
+        })
+    {
+        return result;
+    }
+    recv_scheduler_input(
+        finished_blocked,
+        has_unblocked_task,
+        new_tasks,
+        finished_idle,
+    )
 }
 
 impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
@@ -1836,6 +2104,8 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
         let (mut is_finished, mut session_ending) = (false, false);
         // Replay pipeline: `None` unless enabled for the pool.
         let replay_pipeline = self.pool.replay_pipeline.get().copied();
+        // Spin-before-park: `None` unless enabled for the pool.
+        let replay_spin = self.pool.replay_spin.get().copied();
         let deferred_finishes = Arc::new(DeferredFinishes::default());
 
         // Shadow replay (see `speculation`): `None`s unless enabled for the pool.
@@ -2031,6 +2301,10 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                         Self::max_unique_active_task_count(),
                     )
                 };
+                // Spin-before-park: only for the in-session waits below, not for the wait for
+                // the next session.
+                let mut scheduler_spin =
+                    replay_spin.map(|config| Spin::new(config.budget, SPIN_THREAD_SCHEDULER));
 
                 // The following loop maintains and updates ResultWithTimings as its
                 // externally-provided mutable state for each session in this way:
@@ -2040,7 +2314,8 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                 //    received while waiting for the next session at the end of the loop.
                 'nonaborted_main_loop: loop {
                     while !is_finished {
-                        match recv_scheduler_input(
+                        match recv_scheduler_input_spinning(
+                            scheduler_spin.as_mut(),
                             &finished_blocked_task_receiver,
                             Self::can_receive_unblocked_task(&state_machine),
                             &new_task_receiver,
@@ -2321,6 +2596,11 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                 // registration panic would report an already-finished task as panicked.
                 LazyLock::force(&REPLAY_DEFERRED_FINISH_US);
                 LazyLock::force(&REPLAY_PREFETCH_ACCOUNTS_TOTAL);
+                // Spin-before-park: only the first `handlers` handler threads. Created here, so
+                // its metric registration happens on this thread.
+                let mut handler_spin = replay_spin
+                    .filter(|config| thread_index < config.handlers)
+                    .map(|config| Spin::new(config.budget, SPIN_THREAD_HANDLER));
                 // Metrics only: lets the conflict analyzer see which accounts each task's commit
                 // stored (see `take_committed_accounts` below).
                 if conflict_analyzer.is_enabled() {
@@ -2332,17 +2612,18 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                     speculation.enable_capture();
                 }
                 loop {
-                    let (task, sender, queue) = match runnable_task_receiver.recv() {
-                        Ok(chained_channel::Received::Primary(task)) => (
-                            task,
-                            &finished_blocked_task_sender,
-                            ReplayTaskQueue::Blocked,
-                        ),
-                        Ok(chained_channel::Received::Auxiliary(task)) => {
-                            (task, &finished_idle_task_sender, ReplayTaskQueue::Idle)
-                        }
-                        Err(RecvError) => break,
-                    };
+                    let (task, sender, queue) =
+                        match runnable_task_receiver.recv_spinning(handler_spin.as_mut()) {
+                            Ok(chained_channel::Received::Primary(task)) => (
+                                task,
+                                &finished_blocked_task_sender,
+                                ReplayTaskQueue::Blocked,
+                            ),
+                            Ok(chained_channel::Received::Auxiliary(task)) => {
+                                (task, &finished_idle_task_sender, ReplayTaskQueue::Idle)
+                            }
+                            Err(RecvError) => break,
+                        };
                     defer! {
                         if !thread::panicking() {
                             return;
@@ -2974,6 +3255,162 @@ mod tests {
 
         drop(blocked_sender);
         assert!(matches!(recv(true), Err(RecvError)));
+    }
+
+    #[test]
+    fn test_replay_spin_config_parse() {
+        let default = ReplaySpinConfig {
+            budget: Duration::from_micros(DEFAULT_REPLAY_SPIN_US),
+            handlers: DEFAULT_REPLAY_SPIN_HANDLERS,
+        };
+        assert_eq!(ReplaySpinConfig::parse(None, None), default);
+        assert_eq!(ReplaySpinConfig::parse(Some("soon"), Some("-1")), default);
+        assert_eq!(
+            ReplaySpinConfig::parse(Some(" 20 "), Some("0")),
+            ReplaySpinConfig {
+                budget: Duration::from_micros(20),
+                handlers: 0,
+            }
+        );
+        assert_eq!(
+            ReplaySpinConfig::parse(Some("0"), Some("1000")),
+            ReplaySpinConfig {
+                budget: Duration::from_micros(1),
+                handlers: MAX_REPLAY_SPIN_HANDLERS,
+            }
+        );
+        assert_eq!(
+            ReplaySpinConfig::parse(Some("1000000"), None).budget,
+            Duration::from_micros(MAX_REPLAY_SPIN_US)
+        );
+    }
+
+    #[test]
+    fn test_spin_poll() {
+        let mut spin = Spin::new(Duration::from_secs(10), SPIN_THREAD_HANDLER);
+        // Ready at the first poll: returned, not counted.
+        assert_matches!(
+            spin_poll(&mut spin, || Ok::<_, TryRecvError>(7)),
+            Some(Ok(7))
+        );
+        assert_eq!((spin.hits, spin.expired, spin.spin_ns), (0, 0, 0));
+        // Ready while spinning: a hit.
+        let mut polls = 0;
+        let ready_at_tenth = || {
+            polls += 1;
+            if polls < 10 {
+                Err(TryRecvError::Empty)
+            } else {
+                Ok(polls)
+            }
+        };
+        assert_matches!(spin_poll(&mut spin, ready_at_tenth), Some(Ok(10)));
+        assert_eq!((spin.hits, spin.expired), (1, 0));
+        // A disconnect ends the wait, never swallowed.
+        let mut polls = 0;
+        let disconnected_at_third = || {
+            polls += 1;
+            if polls < 3 {
+                Err(TryRecvError::Empty)
+            } else {
+                Err::<(), _>(TryRecvError::Disconnected)
+            }
+        };
+        assert_matches!(
+            spin_poll(&mut spin, disconnected_at_third),
+            Some(Err(RecvError))
+        );
+        assert_matches!(
+            spin_poll(&mut spin, || Err::<(), _>(TryRecvError::Disconnected)),
+            Some(Err(RecvError))
+        );
+        assert_eq!((spin.hits, spin.expired), (2, 0));
+
+        // Never ready: the budget runs out and the expiry is published (other tests may also
+        // publish, never subtract).
+        let expired = || REPLAY_SPIN_CHILDREN[SPIN_THREAD_HANDLER][1].get();
+        let before = expired();
+        let mut short = Spin::new(Duration::from_micros(1), SPIN_THREAD_HANDLER);
+        let start = Instant::now();
+        assert!(spin_poll(&mut short, || Err::<(), _>(TryRecvError::Empty)).is_none());
+        assert!(start.elapsed() >= Duration::from_micros(1));
+        assert_eq!((short.hits, short.expired), (0, 0));
+        assert!(expired() > before);
+    }
+
+    #[test]
+    fn test_replay_spin_matches_normal_replay() {
+        agave_logger::setup();
+
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10_000_000_000);
+        let payers: Vec<Keypair> = (0..3).map(|_| Keypair::new()).collect();
+        // Fixed, so both replays build identical transactions.
+        let recipients: Vec<Pubkey> = (0..32).map(|_| Pubkey::new_unique()).collect();
+        let replay = |spin: Option<ReplaySpinConfig>| {
+            let bank = Bank::new_for_tests(&genesis_config);
+            let (bank, _bank_forks) = setup_dummy_fork_graph(bank);
+            for payer in &payers {
+                bank.transfer(1_000_000_000, &mint_keypair, &address_of(payer))
+                    .unwrap();
+            }
+            let pool = DefaultSchedulerPool::new_for_verification(Some(3), None, None, None, None);
+            if let Some(spin) = spin {
+                pool.replay_spin.set(spin).unwrap();
+            }
+            let scheduler = pool.do_take_scheduler(SchedulingContext::new(bank.clone()));
+            // A conflict chain on the mint (the 5th transfer failing) interleaved with
+            // non-conflicting transfers, so both handler queues and the scheduler wait.
+            let mut task_id = 0;
+            for round in 0..8u64 {
+                let lamports = if round == 4 {
+                    20_000_000_000
+                } else {
+                    1_000_000 + round
+                };
+                for payer in std::iter::once(&mint_keypair).chain(&payers) {
+                    let tx = ReplayTransaction::from(system_transaction::transfer(
+                        payer,
+                        &recipients[usize::try_from(task_id).unwrap()],
+                        lamports,
+                        genesis_config.hash(),
+                    ));
+                    scheduler.schedule_execution(tx, task_id).unwrap();
+                    task_id += 1;
+                }
+            }
+            let ((result, _timings), scheduler_inner) = scheduler.into_inner();
+            drop::<PooledSchedulerInner<_, _>>(scheduler_inner);
+            let transaction_count = bank.transaction_count();
+            bank.freeze();
+            (result, transaction_count, bank.hash())
+        };
+        let expected = replay(None);
+        assert_matches!(expected.0, Ok(()));
+        // Published at the latest when the scheduler thread exits (other tests may add too).
+        let scheduler_spins = || {
+            REPLAY_SPIN_CHILDREN[SPIN_THREAD_SCHEDULER]
+                .iter()
+                .map(|counter| counter.get())
+                .sum::<u64>()
+        };
+        let spins_before = scheduler_spins();
+        // Spinning on the scheduler and every handler thread, with a budget long enough to
+        // catch hand-offs, and with a 1us budget that expires on almost every wait.
+        for budget in [Duration::from_millis(1), Duration::from_micros(1)] {
+            assert_eq!(
+                replay(Some(ReplaySpinConfig {
+                    budget,
+                    handlers: 3,
+                })),
+                expected
+            );
+        }
+        // The spin config reached the scheduler thread.
+        assert!(scheduler_spins() > spins_before);
     }
 
     #[test]

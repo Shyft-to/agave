@@ -57,9 +57,9 @@ use {
     crossbeam_channel::{Receiver, Sender, TryRecvError},
     log::warn,
     solana_metrics::pipeline_metrics::{
-        REPLAY_PREFETCH_ACCOUNTS_TOTAL, SHADOW_REPLAY_COMPARE_DROPPED, SHADOW_REPLAY_DURATION_US,
-        SHADOW_REPLAY_QUEUE_FULL, SHADOW_REPLAY_READY_LEAD_US, SHADOW_REPLAY_SESSION_END_WAIT_US,
-        SHADOW_REPLAY_TOTAL,
+        REPLAY_PREFETCH_ACCOUNTS_TOTAL, SHADOW_REPLAY_BY_VALUE_COMPARE_CHILDREN,
+        SHADOW_REPLAY_COMPARE_DROPPED, SHADOW_REPLAY_DURATION_US, SHADOW_REPLAY_QUEUE_FULL,
+        SHADOW_REPLAY_READY_LEAD_US, SHADOW_REPLAY_SESSION_END_WAIT_US, SHADOW_REPLAY_TOTAL,
     },
     solana_pubkey::Pubkey,
     solana_runtime::{
@@ -81,7 +81,7 @@ use {
         collections::{HashMap, HashSet},
         fmt,
         sync::{
-            Arc, Mutex, MutexGuard, PoisonError, Weak,
+            Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak,
             atomic::{AtomicBool, AtomicU64, Ordering},
         },
         thread::sleep,
@@ -972,6 +972,8 @@ impl HandlerSpeculation {
     /// Once per handler thread.
     pub(crate) fn enable_capture(&self) {
         enable_committed_effects_capture();
+        // Registered here, once per handler thread, rather than mid-task.
+        LazyLock::force(&SHADOW_REPLAY_BY_VALUE_COMPARE_CHILDREN);
     }
 
     /// Replay pipeline: counts how one real execution used its prefetch.
@@ -1071,7 +1073,17 @@ impl HandlerSpeculation {
             result.account_keys_len,
             &programs,
             || inputs.map(upgradeable_program_data).unwrap_or_default(),
-            || inputs.is_some_and(|inputs| loaded_inputs_unchanged(bank, inputs)),
+            || {
+                let Some(inputs) = inputs else {
+                    return false;
+                };
+                // TEMPORARY metric (remove once read): the by-value comparison's own cost.
+                let start = Instant::now();
+                let unchanged = loaded_inputs_unchanged(bank, inputs);
+                SHADOW_REPLAY_BY_VALUE_COMPARE_CHILDREN[usize::from(!unchanged)]
+                    .observe(start.elapsed().as_micros() as f64);
+                unchanged
+            },
         )?;
         result.output.take().map(|(output, _)| (output, by))
     }

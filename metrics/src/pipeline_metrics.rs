@@ -808,6 +808,137 @@ pub static DATA_SET_COMPLETIONS_TOTAL: LazyLock<prometheus::IntCounterVec> = Laz
     )
 });
 
+/// Erasure-recovered data shreds, and what became of the turbine copy of each,
+/// counted in `window_service` (added 2026-12-10 to tell late data shreds from
+/// lost ones). Labeled by `event`:
+/// - `recovered`: a data shred accepted into the blockstore as rebuilt by
+///   erasure recovery (one per shred, not per data set);
+/// - `arrived_later`: a data shred received over turbine (not repair) for a
+///   `(slot, index)` this node had already rebuilt by recovery, with the same
+///   Merkle root as the rebuilt one: the shred was late, not lost;
+/// - `arrived_conflicting`: as `arrived_later`, but with a different Merkle
+///   root (another version of the slot, e.g. the slot was cleared and
+///   received again, or a leader sent two versions); not a late copy.
+///
+/// Each recovered shred's later arrival is counted at most once (the first
+/// copy seen). Lost (never received while cached) ~= `recovered` -
+/// `arrived_later`; if an insert call fails after recovery, its `recovered`
+/// shreds are not counted (rare), which can bias this slightly low. Only
+/// arrivals while the slot is still in `window_service`'s 64-slot payload
+/// cache are seen, so very late shreds count as lost. The batch's shreds are
+/// checked before its insert, so a shred received in the same batch as the
+/// coding shreds that recovered it counts as received, not recovered.
+pub static RECOVERED_DATA_SHREDS_TOTAL: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
+    crate::prometheus_metrics::register_int_counter_vec(
+        "agave_recovered_data_shreds_total",
+        "Erasure-recovered data shreds and later turbine arrivals of the same shreds",
+        &["event"],
+    )
+});
+
+/// For each `agave_recovered_data_shreds_total{event="arrived_later"}`: time
+/// from the recovered shred being accepted (`window_service`'s pre-write hook)
+/// to the turbine copy's batch being dequeued by `window_service`, in
+/// microseconds. How late the late data shreds are.
+pub static RECOVERED_DATA_SHRED_LATE_US: LazyLock<Histogram> = LazyLock::new(|| {
+    register_histogram(
+        "agave_recovered_data_shred_late_us",
+        "Time from a data shred's erasure recovery to its turbine copy arriving, in microseconds",
+    )
+});
+
+/// Shreds dequeued by `window_service` (after sigverify and deserialization),
+/// labeled by `source` (`turbine`: Original block location, not repair;
+/// `repair`: repair responses) and `type` (`data`, `code`). Turbine sends a
+/// FEC set's data and coding shreds in about equal numbers, so the turbine
+/// data:code ratio shows whether data shreds go missing more than coding ones.
+/// Shreds for an Alternate block location (repair of another version) are
+/// counted as `repair`.
+pub static WINDOW_SHREDS_RECEIVED_TOTAL: LazyLock<prometheus::IntCounterVec> =
+    LazyLock::new(|| {
+        crate::prometheus_metrics::register_int_counter_vec(
+            "agave_window_shreds_received_total",
+            "Shreds received by window_service, by source and type",
+            &["source", "type"],
+        )
+    });
+
+/// TEMPORARY (to be removed once read, per the 2026-12-10 plan): wall time of
+/// shadow replay's by-value comparison in commit mode (`inputs_unchanged` in
+/// `HandlerSpeculation::committable`: reloading every input of the early run,
+/// program data included, and comparing it), in microseconds, labeled by
+/// `result` (`unchanged`: the early result may be committed by value;
+/// `changed`: it is executed normally). Runs on the handler thread before
+/// `handle_start`, so `agave_replay_task_duration_us` does not include it.
+pub static SHADOW_REPLAY_BY_VALUE_COMPARE_US: LazyLock<HistogramVec> = LazyLock::new(|| {
+    register_histogram_vec(
+        "agave_shadow_replay_by_value_compare_us",
+        "TEMPORARY: wall time of shadow replay's by-value input comparison, in microseconds",
+        &["result"],
+    )
+});
+
+/// `SHADOW_REPLAY_BY_VALUE_COMPARE_US` children resolved once:
+/// `[unchanged, changed]`.
+pub static SHADOW_REPLAY_BY_VALUE_COMPARE_CHILDREN: LazyLock<[Histogram; 2]> =
+    LazyLock::new(|| {
+        ["unchanged", "changed"]
+            .map(|result| SHADOW_REPLAY_BY_VALUE_COMPARE_US.with_label_values(&[result]))
+    });
+
+/// 1 when spin-before-park (`AGAVE_REPLAY_SPIN=1`, "S2") was enabled for the
+/// unified scheduler pool at startup, else 0.
+pub static REPLAY_SPIN_ENABLED: LazyLock<prometheus::Gauge> = LazyLock::new(|| {
+    crate::prometheus_metrics::register_gauge(
+        "agave_replay_spin_enabled",
+        "Whether unified scheduler threads spin before parking",
+    )
+});
+
+/// `thread` label values of the replay spin metrics, in the index order of
+/// their children.
+pub const REPLAY_SPIN_THREADS: [&str; 2] = ["scheduler", "handler"];
+
+/// Spin-before-park (`AGAVE_REPLAY_SPIN=1`): waits of the unified scheduler's
+/// scheduler thread and spinning handler threads whose first poll found
+/// nothing, labeled by `thread` and `outcome`:
+/// - `hit`: an input arrived while spinning (no park);
+/// - `expired`: the spin budget ran out; the thread went on to the normal wait
+///   (`WakeEvent::recv_with`: a short backoff, then a futex park).
+///
+/// Counted in thread-local counters, published on each `expired` and every
+/// 1024 `hit`s, so recent hits can lag.
+pub static REPLAY_SPIN_TOTAL: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
+    crate::prometheus_metrics::register_int_counter_vec(
+        "agave_replay_spin_total",
+        "Unified scheduler spin-before-park outcomes, by thread kind",
+        &["thread", "outcome"],
+    )
+});
+
+/// `REPLAY_SPIN_TOTAL` children resolved once, `[thread][hit, expired]`.
+pub static REPLAY_SPIN_CHILDREN: LazyLock<[[IntCounter; 2]; 2]> = LazyLock::new(|| {
+    REPLAY_SPIN_THREADS.map(|thread| {
+        ["hit", "expired"].map(|outcome| REPLAY_SPIN_TOTAL.with_label_values(&[thread, outcome]))
+    })
+});
+
+/// Spin-before-park: microseconds spent spinning (the CPU cost), by `thread`.
+/// Published with `REPLAY_SPIN_TOTAL`.
+pub static REPLAY_SPIN_US_TOTAL: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
+    crate::prometheus_metrics::register_int_counter_vec(
+        "agave_replay_spin_us_total",
+        "Microseconds unified scheduler threads spent spinning before parking",
+        &["thread"],
+    )
+});
+
+/// `REPLAY_SPIN_US_TOTAL` children resolved once, indexed as
+/// `REPLAY_SPIN_THREADS`.
+pub static REPLAY_SPIN_US_CHILDREN: LazyLock<[IntCounter; 2]> = LazyLock::new(|| {
+    REPLAY_SPIN_THREADS.map(|thread| REPLAY_SPIN_US_TOTAL.with_label_values(&[thread]))
+});
+
 /// Fine-grained breakdown of the `collect_entries` stage above (observed
 /// p90 ~1ms), labeled by `phase`. Unlike `EXECUTE_PHASE_DURATION_US`, these
 /// are NOT derived from a pre-existing cumulative counters struct --
@@ -1061,6 +1192,27 @@ mod tests {
         REPLAY_DEFERRED_FINISH_US.observe(0.0);
         REPLAY_DEFERRED_FINISH_WAIT_US.observe(0.0);
         REPLAY_PREFETCH_ACCOUNTS_TOTAL.with_label_values(&["hit"]);
+        RECOVERED_DATA_SHREDS_TOTAL.with_label_values(&["arrived_later"]);
+        RECOVERED_DATA_SHRED_LATE_US.observe(0.0);
+        WINDOW_SHREDS_RECEIVED_TOTAL.with_label_values(&["turbine", "data"]);
+        for child in SHADOW_REPLAY_BY_VALUE_COMPARE_CHILDREN.iter() {
+            child.observe(0.0);
+        }
+        REPLAY_SPIN_ENABLED.get();
+        for (thread, children) in REPLAY_SPIN_THREADS.iter().zip(REPLAY_SPIN_CHILDREN.iter()) {
+            for (outcome, child) in ["hit", "expired"].iter().zip(children.iter()) {
+                child.inc_by(0);
+                assert_eq!(
+                    REPLAY_SPIN_TOTAL
+                        .with_label_values(&[thread, outcome])
+                        .get(),
+                    child.get()
+                );
+            }
+        }
+        for child in REPLAY_SPIN_US_CHILDREN.iter() {
+            child.inc_by(0);
+        }
 
         // Resolves all queue x part children of the replay task histogram.
         for (queue, children) in REPLAY_TASK_QUEUES
