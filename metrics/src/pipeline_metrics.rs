@@ -863,29 +863,6 @@ pub static WINDOW_SHREDS_RECEIVED_TOTAL: LazyLock<prometheus::IntCounterVec> =
         )
     });
 
-/// TEMPORARY (to be removed once read, per the 2026-12-10 plan): wall time of
-/// shadow replay's by-value comparison in commit mode (`inputs_unchanged` in
-/// `HandlerSpeculation::committable`: reloading every input of the early run,
-/// program data included, and comparing it), in microseconds, labeled by
-/// `result` (`unchanged`: the early result may be committed by value;
-/// `changed`: it is executed normally). Runs on the handler thread before
-/// `handle_start`, so `agave_replay_task_duration_us` does not include it.
-pub static SHADOW_REPLAY_BY_VALUE_COMPARE_US: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register_histogram_vec(
-        "agave_shadow_replay_by_value_compare_us",
-        "TEMPORARY: wall time of shadow replay's by-value input comparison, in microseconds",
-        &["result"],
-    )
-});
-
-/// `SHADOW_REPLAY_BY_VALUE_COMPARE_US` children resolved once:
-/// `[unchanged, changed]`.
-pub static SHADOW_REPLAY_BY_VALUE_COMPARE_CHILDREN: LazyLock<[Histogram; 2]> =
-    LazyLock::new(|| {
-        ["unchanged", "changed"]
-            .map(|result| SHADOW_REPLAY_BY_VALUE_COMPARE_US.with_label_values(&[result]))
-    });
-
 /// 1 when spin-before-park (`AGAVE_REPLAY_SPIN=1`, "S2") was enabled for the
 /// unified scheduler pool at startup, else 0.
 pub static REPLAY_SPIN_ENABLED: LazyLock<prometheus::Gauge> = LazyLock::new(|| {
@@ -1195,9 +1172,6 @@ mod tests {
         RECOVERED_DATA_SHREDS_TOTAL.with_label_values(&["arrived_later"]);
         RECOVERED_DATA_SHRED_LATE_US.observe(0.0);
         WINDOW_SHREDS_RECEIVED_TOTAL.with_label_values(&["turbine", "data"]);
-        for child in SHADOW_REPLAY_BY_VALUE_COMPARE_CHILDREN.iter() {
-            child.observe(0.0);
-        }
         REPLAY_SPIN_ENABLED.get();
         for (thread, children) in REPLAY_SPIN_THREADS.iter().zip(REPLAY_SPIN_CHILDREN.iter()) {
             for (outcome, child) in ["hit", "expired"].iter().zip(children.iter()) {
