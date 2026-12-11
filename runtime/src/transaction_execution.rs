@@ -789,6 +789,58 @@ impl CommittedBatchFinish<'_> {
 /// `LoadedInputs`: sorted by address, `None` for an account that did not exist.
 pub type PrefetchedAccounts = LoadedInputs;
 
+/// Unified scheduler preload (`AGAVE_REPLAY_PRELOAD`): `tx`'s account keys as
+/// `bank` has them now, without executing it, for a later real execution to
+/// take through `install_prefetched_accounts`. Returns the accounts in the
+/// shape of `LoadedInputs` (sorted and deduplicated by address, `None` for an
+/// account that does not exist) and their total data bytes, or `None` if the
+/// bank's execution gate refused (the bank is being quiesced) or `cancelled`
+/// became true.
+///
+/// - The program ids of `tx`'s instructions are skipped: programs are never
+///   taken from a prefetch (see `program_inputs`).
+/// - Loading stops once the total data bytes exceed `max_data_bytes`, so a
+///   preload copies at most that plus one account.
+/// - The loads don't populate the accounts read cache: a preload must not
+///   evict hot entries for accounts a real execution may never load.
+///
+/// The loads return what `Bank`'s `AccountLoadCallback` (the SVM's loads)
+/// returns, minus the read-cache side effect. The CALLER must read the versions
+/// it proves the accounts unchanged with BEFORE calling this, and must only
+/// install the accounts it proved unchanged.
+pub fn preload_account_keys(
+    bank: &Bank,
+    tx: &impl TransactionWithMeta,
+    max_data_bytes: usize,
+    cancelled: impl Fn() -> bool,
+) -> Option<(LoadedInputs, usize)> {
+    // Held during the loads, like an early execution: a bank being quiesced is not loaded from.
+    let _gate = bank.try_enter_transaction_execution()?;
+    let program_ids: Vec<Pubkey> = tx
+        .program_instructions_iter()
+        .map(|(program_id, _)| *program_id)
+        .collect();
+    let mut accounts = LoadedInputs::with_capacity(tx.account_keys().len());
+    let mut data_bytes = 0usize;
+    for address in tx.account_keys().iter() {
+        if cancelled() {
+            return None;
+        }
+        if program_ids.contains(address) {
+            continue;
+        }
+        let account = bank.get_account_do_not_populate_read_cache(address);
+        data_bytes = data_bytes.saturating_add(account.as_ref().map_or(0, |a| a.data().len()));
+        accounts.push((*address, account));
+        if data_bytes > max_data_bytes {
+            break;
+        }
+    }
+    accounts.sort_by_key(|(address, _)| *address);
+    accounts.dedup_by_key(|(address, _)| *address);
+    Some((accounts, data_bytes))
+}
+
 /// How the accounts of an installed prefetch were used.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PrefetchCounts {

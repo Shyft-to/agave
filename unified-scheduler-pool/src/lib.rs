@@ -98,6 +98,8 @@ enum CheckPoint<'a> {
     TaskHandled(OrderedTaskId),
     TaskAccumulated(OrderedTaskId, &'a Result<()>),
     SpeculationStarted(OrderedTaskId),
+    Preloaded(OrderedTaskId),
+    BeforeEarlyExecution(OrderedTaskId),
     Speculated(OrderedTaskId),
     SpeculationAcked(OrderedTaskId),
     SpeculationDrained(OrderedTaskId),
@@ -186,6 +188,12 @@ const REPLAY_PIPELINE_ENV: &str = "AGAVE_REPLAY_PIPELINE";
 /// from accounts-db, which is used, and compared (value `1`).
 #[cfg_attr(test, allow(dead_code))]
 const REPLAY_PIPELINE_VERIFY_ENV: &str = "AGAVE_REPLAY_PIPELINE_VERIFY";
+/// With `AGAVE_REPLAY_PIPELINE=1` and shadow replay: the speculation threads
+/// also preload each blocked task's accounts, and a real execution with no
+/// early result takes those proven unchanged (value `1`; see
+/// `speculation::Preload`).
+#[cfg_attr(test, allow(dead_code))]
+const REPLAY_PRELOAD_ENV: &str = "AGAVE_REPLAY_PRELOAD";
 
 #[cfg_attr(test, allow(dead_code))]
 fn env_flag(name: &str) -> bool {
@@ -350,6 +358,8 @@ fn spin_poll<T>(
 struct ReplayPipelineConfig {
     /// Verify every prefetched account against accounts-db.
     verify: bool,
+    /// Preload blocked tasks' accounts (`AGAVE_REPLAY_PRELOAD`).
+    preload: bool,
     /// Tests only: every deferred finish panics.
     #[cfg(test)]
     panic_in_deferred_finish: bool,
@@ -768,16 +778,18 @@ where
         #[cfg(not(test))]
         if env_flag(REPLAY_PIPELINE_ENV) {
             let verify = env_flag(REPLAY_PIPELINE_VERIFY_ENV);
+            let preload = env_flag(REPLAY_PRELOAD_ENV);
             warn!(
                 "replay pipeline enabled ({REPLAY_PIPELINE_ENV}=1): transactions hand their \
                  account locks back before forwarding votes, updating the priority-fee cache and \
                  sending their status; with shadow replay, real executions take accounts proven \
                  unchanged from their early run (verified against accounts-db: {verify}, \
-                 {REPLAY_PIPELINE_VERIFY_ENV})"
+                 {REPLAY_PIPELINE_VERIFY_ENV}), and from a preload of blocked tasks' accounts \
+                 ({REPLAY_PRELOAD_ENV}: {preload})"
             );
             let _ = scheduler_pool
                 .replay_pipeline
-                .set(ReplayPipelineConfig { verify });
+                .set(ReplayPipelineConfig { verify, preload });
         }
         REPLAY_PIPELINE_ENABLED.set(if scheduler_pool.replay_pipeline.get().is_some() {
             1.0
@@ -1127,34 +1139,129 @@ impl ReplayTaskQueue {
     }
 }
 
+/// How the handler ran a task; the `path` label of
+/// `agave_replay_task_duration_us`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayTaskPath {
+    /// Normal execution, nothing served by the replay pipeline's prefetch.
+    Executed,
+    /// Normal execution with at least one account served by the prefetch.
+    Prefetched,
+    /// Shadow replay commit mode: the proven early result was committed instead.
+    CommittedEarly,
+    /// Normal execution with at least one account served by the task's preload.
+    Preloaded,
+}
+
+impl ReplayTaskPath {
+    /// `committed_early` and `prefetch` as returned by `execute_task_with_handler`.
+    fn of(committed_early: Option<bool>, prefetch: &PrefetchCounts) -> Self {
+        if committed_early == Some(true) {
+            Self::CommittedEarly
+        } else if prefetch.hits > 0 {
+            Self::Prefetched
+        } else {
+            Self::Executed
+        }
+    }
+
+    /// Index into `REPLAY_TASK_PATHS` / `REPLAY_TASK_DURATION_CHILDREN`.
+    fn index(self) -> usize {
+        match self {
+            Self::Executed => 0,
+            Self::Prefetched => 1,
+            Self::CommittedEarly => 2,
+            Self::Preloaded => 3,
+        }
+    }
+}
+
+/// Index of the `decide` part in `REPLAY_TASK_PARTS`, set after the sample is built.
+const REPLAY_TASK_PART_DECIDE: usize = 15;
+
 /// One task's `agave_replay_task_duration_us` values, copied out of its
 /// `ExecutedTask` before the task is sent back, and observed after the send so
 /// the histogram work stays off the conflict-chain critical path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ReplayTaskTimingSample {
     queue: ReplayTaskQueue,
+    path: ReplayTaskPath,
     /// In the order of `REPLAY_TASK_PARTS`.
     values_us: [u64; REPLAY_TASK_PARTS.len()],
 }
 
 impl ReplayTaskTimingSample {
-    fn new(queue: ReplayTaskQueue, handle: Duration, timings: &ExecuteTimings) -> Self {
+    fn new(
+        queue: ReplayTaskQueue,
+        path: ReplayTaskPath,
+        handle: Duration,
+        timings: &ExecuteTimings,
+    ) -> Self {
+        let metric = |timing_type| timings.metrics[timing_type].0;
+        let handle_us = u64::try_from(handle.as_micros()).unwrap_or(u64::MAX);
+        let check = metric(ExecuteTimingType::CheckUs);
+        let validate_fees = metric(ExecuteTimingType::ValidateFeesUs);
+        let load = metric(ExecuteTimingType::LoadUs);
+        let execute = metric(ExecuteTimingType::ExecuteUs);
+        let balances = metric(ExecuteTimingType::CollectBalancesUs);
+        let store = metric(ExecuteTimingType::StoreUs);
+        let commit_other = metric(ExecuteTimingType::UpdateStakesCacheUs)
+            .saturating_add(metric(ExecuteTimingType::UpdateTransactionStatuses))
+            .saturating_add(metric(ExecuteTimingType::CollectLogsUs));
+        let costs = metric(ExecuteTimingType::CheckBlockLimitsUs);
+        let timed = [
+            check,
+            validate_fees,
+            load,
+            execute,
+            balances,
+            store,
+            commit_other,
+            costs,
+        ]
+        .into_iter()
+        .fold(0u64, u64::saturating_add);
         Self {
             queue,
+            path,
             values_us: [
-                u64::try_from(handle.as_micros()).unwrap_or(u64::MAX),
-                timings.metrics[ExecuteTimingType::LoadUs].0,
-                timings.metrics[ExecuteTimingType::ExecuteUs].0,
+                handle_us,
+                load,
+                execute,
                 timings.execute_accessories.process_message_us.0,
                 timings.details.execute_us.0,
                 timings.details.serialize_us.0,
                 timings.details.create_vm_us.0,
+                check,
+                validate_fees,
+                metric(ExecuteTimingType::FilterExecutableUs)
+                    .saturating_add(metric(ExecuteTimingType::ProgramCacheUs)),
+                balances,
+                store,
+                commit_other,
+                costs,
+                handle_us.saturating_sub(timed),
+                // `decide`: measured outside the handler, see `set_decide`.
+                0,
             ],
         }
     }
 
+    /// The prefetch came from the task's preload, not from an early result.
+    fn mark_preloaded(&mut self) {
+        if self.path == ReplayTaskPath::Prefetched {
+            self.path = ReplayTaskPath::Preloaded;
+        }
+    }
+
+    /// Shadow replay's per-task decision before the handler ran.
+    fn set_decide(&mut self, decide: Duration) {
+        self.values_us[REPLAY_TASK_PART_DECIDE] =
+            u64::try_from(decide.as_micros()).unwrap_or(u64::MAX);
+    }
+
     fn observe(&self) {
-        let children = &REPLAY_TASK_DURATION_CHILDREN[self.queue.index()];
+        let children = &REPLAY_TASK_DURATION_CHILDREN[self.queue.index()][self.path.index()];
         for (child, value_us) in children.iter().zip(self.values_us) {
             child.observe(value_us as f64);
         }
@@ -1915,7 +2022,12 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                 (result, committed_early.map(|_| false))
             }
         };
-        let timing_sample = ReplayTaskTimingSample::new(queue, handle_start.elapsed(), &timings);
+        let timing_sample = ReplayTaskTimingSample::new(
+            queue,
+            ReplayTaskPath::of(committed_early, &prefetch_counts),
+            handle_start.elapsed(),
+            &timings,
+        );
         handler_timings.lock().unwrap().accumulate(&timings);
         (
             ExecutedTask { task, result },
@@ -2123,6 +2235,7 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                         config.max_idle_sleep,
                         commit,
                         replay_pipeline.is_some(),
+                        replay_pipeline.is_some_and(|config| config.preload),
                     );
                     self.speculation = Some(shared);
                     (
@@ -2645,26 +2758,37 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                     drop(take_committed_accounts());
                     // Shadow replay: take this task's early result, if any, and check its
                     // validity before this execution changes anything.
-                    let mut speculated = handler_speculation.as_ref().and_then(|speculation| {
-                        speculation.before_execution(
-                            &task,
-                            queue == ReplayTaskQueue::Blocked,
-                            runnable_task_receiver.context().bank(),
-                        )
-                    });
+                    let decide_start = Instant::now();
+                    let speculation::BeforeExecution {
+                        mut speculated,
+                        preload,
+                    } = handler_speculation
+                        .as_ref()
+                        .map(|speculation| {
+                            speculation.before_execution(
+                                &task,
+                                queue == ReplayTaskQueue::Blocked,
+                                runnable_task_receiver.context().bank(),
+                            )
+                        })
+                        .unwrap_or_default();
                     let handle_start = Instant::now();
                     // Commit mode: commit the early result if it was proven committable.
                     let speculative_output = speculated
                         .as_mut()
                         .and_then(|speculated| speculated.take_commit_output());
                     // Replay pipeline: the accounts proven unchanged since the early run are
-                    // taken from it, for the normal execution only.
-                    let prefetch = speculated
+                    // taken from it, for the normal execution only; without an early result,
+                    // those proven unchanged since the task's preload.
+                    let early_prefetch = speculated
                         .as_mut()
-                        .and_then(|speculated| speculated.take_prefetch())
+                        .and_then(|speculated| speculated.take_prefetch());
+                    let preloaded = early_prefetch.is_none() && preload.is_some();
+                    let prefetch = early_prefetch
+                        .or(preload)
                         .zip(replay_pipeline)
                         .map(|(accounts, config)| (accounts, config.verify));
-                    let (executed_task, timing_sample, committed_early, prefetch_counts) =
+                    let (executed_task, mut timing_sample, committed_early, prefetch_counts) =
                         Self::execute_task_with_handler(
                             runnable_task_receiver.context(),
                             task,
@@ -2674,6 +2798,10 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                             speculative_output,
                             prefetch,
                         );
+                    timing_sample.set_decide(handle_start.duration_since(decide_start));
+                    if preloaded {
+                        timing_sample.mark_preloaded();
+                    }
                     // Shadow replay: bump the versions of what the commit changed BEFORE the
                     // task is reported finished (which lets conflicting tasks run).
                     let compare_job = handler_speculation.as_ref().and_then(|speculation| {
@@ -2722,6 +2850,9 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                         && let Some(speculation) = &handler_speculation
                     {
                         speculation.record_prefetch(prefetch_counts);
+                        if preloaded {
+                            speculation.record_preload_mismatches(prefetch_counts.mismatches);
+                        }
                     }
                     // Still inside the `defer!` scope above: keep these infallible (atomic
                     // histogram updates and a non-blocking try_send), or a panic here would
@@ -5141,13 +5272,29 @@ mod tests {
         timings.details.execute_us = Saturating(5);
         timings.details.serialize_us = Saturating(6);
         timings.details.create_vm_us = Saturating(7);
+        timings.metrics[ExecuteTimingType::CheckUs] += 11;
+        timings.metrics[ExecuteTimingType::ValidateFeesUs] += 13;
+        timings.metrics[ExecuteTimingType::FilterExecutableUs] += 1;
+        timings.metrics[ExecuteTimingType::ProgramCacheUs] += 16;
+        timings.metrics[ExecuteTimingType::CollectBalancesUs] += 19;
+        timings.metrics[ExecuteTimingType::StoreUs] += 23;
+        timings.metrics[ExecuteTimingType::UpdateStakesCacheUs] += 1;
+        timings.metrics[ExecuteTimingType::UpdateTransactionStatuses] += 2;
+        timings.metrics[ExecuteTimingType::CollectLogsUs] += 26;
+        timings.metrics[ExecuteTimingType::CheckBlockLimitsUs] += 31;
         // Not exported; must not leak into any part.
-        timings.metrics[ExecuteTimingType::CheckUs] += 99;
         timings.details.deserialize_us = Saturating(99);
+        timings.metrics[ExecuteTimingType::UpdateExecutorsUs] += 99;
 
-        let sample =
-            ReplayTaskTimingSample::new(ReplayTaskQueue::Idle, Duration::from_micros(1), &timings);
+        let mut sample = ReplayTaskTimingSample::new(
+            ReplayTaskQueue::Idle,
+            ReplayTaskPath::Executed,
+            Duration::from_micros(200),
+            &timings,
+        );
+        sample.set_decide(Duration::from_micros(37));
         assert_eq!(sample.queue, ReplayTaskQueue::Idle);
+        assert_eq!(sample.path, ReplayTaskPath::Executed);
         let by_part: Vec<_> = REPLAY_TASK_PARTS
             .iter()
             .copied()
@@ -5156,14 +5303,98 @@ mod tests {
         assert_eq!(
             by_part,
             [
-                ("handle", 1),
+                ("handle", 200),
                 ("load", 2),
                 ("execute", 3),
                 ("process_message", 4),
                 ("vm_execute_inner", 5),
                 ("vm_serialize", 6),
                 ("vm_create", 7),
+                ("check", 11),
+                ("validate_fees", 13),
+                ("program_cache", 17),
+                ("balances", 19),
+                ("store", 23),
+                ("commit_other", 29),
+                ("costs", 31),
+                // 200 - (11 + 13 + 2 + 3 + 19 + 23 + 29 + 31)
+                ("untimed", 69),
+                ("decide", 37),
             ]
+        );
+
+        // `untimed` saturates when the timers exceed the handler's wall time.
+        let sample = ReplayTaskTimingSample::new(
+            ReplayTaskQueue::Blocked,
+            ReplayTaskPath::CommittedEarly,
+            Duration::from_micros(1),
+            &timings,
+        );
+        assert_eq!(sample.values_us[14], 0);
+        assert_eq!(sample.values_us[REPLAY_TASK_PART_DECIDE], 0);
+    }
+
+    #[test]
+    fn test_replay_task_path() {
+        use solana_metrics::pipeline_metrics::REPLAY_TASK_PATHS;
+
+        for (path, label) in [
+            (ReplayTaskPath::Executed, "executed"),
+            (ReplayTaskPath::Prefetched, "prefetched"),
+            (ReplayTaskPath::CommittedEarly, "committed_early"),
+            (ReplayTaskPath::Preloaded, "preloaded"),
+        ] {
+            assert_eq!(REPLAY_TASK_PATHS[path.index()], label);
+        }
+        // Only a sample served by a prefetch becomes `preloaded`.
+        let timings = ExecuteTimings::default();
+        let sample = |path| {
+            let mut sample = ReplayTaskTimingSample::new(
+                ReplayTaskQueue::Blocked,
+                path,
+                Duration::ZERO,
+                &timings,
+            );
+            sample.mark_preloaded();
+            sample.path
+        };
+        assert_eq!(
+            sample(ReplayTaskPath::Prefetched),
+            ReplayTaskPath::Preloaded
+        );
+        assert_eq!(sample(ReplayTaskPath::Executed), ReplayTaskPath::Executed);
+        assert_eq!(
+            sample(ReplayTaskPath::CommittedEarly),
+            ReplayTaskPath::CommittedEarly
+        );
+        assert_eq!(REPLAY_TASK_PARTS[REPLAY_TASK_PART_DECIDE], "decide");
+        assert_eq!(REPLAY_TASK_PARTS[14], "untimed");
+
+        let none = PrefetchCounts::default();
+        let hit = PrefetchCounts {
+            hits: 1,
+            ..PrefetchCounts::default()
+        };
+        // Verify mode reads accounts-db for every account: not `prefetched`.
+        let verified = PrefetchCounts {
+            verified: 3,
+            mismatches: 1,
+            ..PrefetchCounts::default()
+        };
+        assert_eq!(ReplayTaskPath::of(None, &none), ReplayTaskPath::Executed);
+        assert_eq!(ReplayTaskPath::of(None, &hit), ReplayTaskPath::Prefetched);
+        assert_eq!(
+            ReplayTaskPath::of(None, &verified),
+            ReplayTaskPath::Executed
+        );
+        // A commit that fell back to a normal execution.
+        assert_eq!(
+            ReplayTaskPath::of(Some(false), &none),
+            ReplayTaskPath::Executed
+        );
+        assert_eq!(
+            ReplayTaskPath::of(Some(true), &none),
+            ReplayTaskPath::CommittedEarly
         );
     }
 
@@ -5203,7 +5434,7 @@ mod tests {
 
         let load_sum = |queue: &str| {
             REPLAY_TASK_DURATION_US
-                .with_label_values(&[queue, "load"])
+                .with_label_values(&[queue, "executed", "load"])
                 .get_sample_sum()
         };
         let (idle_before, blocked_before) = (load_sum("idle"), load_sum("blocked"));
@@ -5562,7 +5793,15 @@ mod tests {
     fn replay_pipeline(verify: bool) -> ReplayPipelineConfig {
         ReplayPipelineConfig {
             verify,
+            preload: false,
             panic_in_deferred_finish: false,
+        }
+    }
+
+    fn replay_pipeline_with_preload(verify: bool) -> ReplayPipelineConfig {
+        ReplayPipelineConfig {
+            preload: true,
+            ..replay_pipeline(verify)
         }
     }
 
@@ -5786,6 +6025,7 @@ mod tests {
             sender,
             Some(ReplayPipelineConfig {
                 verify: false,
+                preload: false,
                 panic_in_deferred_finish: true,
             }),
             None,
@@ -5822,23 +6062,55 @@ mod tests {
         ),
         verify: bool,
     ) -> Arc<Speculation> {
+        let speculation = pipeline_matches_normal_replay(
+            setup,
+            replay_pipeline(verify),
+            false,
+            &[
+                &CheckPoint::BufferedOrDroppedTask(1),
+                &CheckPoint::Speculated(1),
+                &TestCheckPoint::AfterSpeculated,
+            ],
+            // Some prefetch cases make tx1 fail.
+            false,
+        );
+        assert_eq!(speculation.count(speculation::Event::Speculated), 1);
+        speculation
+    }
+
+    /// Replays the pair from `setup` twice: with shadow replay off, then with `pipeline`, shadow
+    /// replay (commit mode if `commit`), one handler stalling task 0 (`AfterSpeculated`) and
+    /// `check_points`. Asserts the same session result and bank hash; returns the second run's
+    /// speculation (all threads joined).
+    fn pipeline_matches_normal_replay(
+        setup: impl Fn() -> (
+            Arc<Bank>,
+            Arc<RwLock<BankForks>>,
+            ReplayTransaction,
+            ReplayTransaction,
+        ),
+        pipeline: ReplayPipelineConfig,
+        commit: bool,
+        check_points: &[&dyn Debug],
+        expect_ok: bool,
+    ) -> Arc<Speculation> {
         let (bank, _bank_forks, tx0, tx1) = setup();
         let expected_result = plain_replay(&bank, vec![tx0, tx1], None);
+        if expect_ok {
+            // Both transactions succeed, so the comparison covers their executions.
+            assert_matches!(expected_result, Ok(()));
+        }
         bank.freeze();
         let expected = (expected_result, bank.hash());
 
         let (bank, _bank_forks, tx0, tx1) = setup();
-        let _progress = sleepless_testing::setup(&[
-            &CheckPoint::BufferedOrDroppedTask(1),
-            &CheckPoint::Speculated(1),
-            &TestCheckPoint::AfterSpeculated,
-        ]);
+        let _progress = sleepless_testing::setup(check_points);
         let (sender, _receiver) = crossbeam_channel::unbounded();
         let pool = new_replay_pipeline_pool::<StallUntilSpeculatedHandler>(
             1,
             sender,
-            Some(replay_pipeline(verify)),
-            Some(false),
+            Some(pipeline),
+            Some(commit),
         );
         let scheduler = pool.do_take_scheduler(SchedulingContext::new(bank.clone()));
         let speculation = scheduler.inner.thread_manager.speculation.clone().unwrap();
@@ -5846,10 +6118,156 @@ mod tests {
         scheduler.schedule_execution(tx1, 1).unwrap();
         let ((result, _timings), scheduler_inner) = scheduler.into_inner();
         drop::<PooledSchedulerInner<_, _>>(scheduler_inner);
-        assert_eq!(speculation.count(speculation::Event::Speculated), 1);
         bank.freeze();
         assert_eq!((result, bank.hash()), expected);
         speculation
+    }
+
+    fn preload_counts(speculation: &Speculation) -> Vec<(speculation::Event, u64)> {
+        [
+            speculation::Event::TooLate,
+            speculation::Event::Ineligible,
+            speculation::Event::Refused,
+            speculation::Event::NotProcessed,
+            speculation::Event::Speculated,
+            speculation::Event::CommittedByVersion,
+            speculation::Event::CommittedByValue,
+            speculation::Event::Preloaded,
+            speculation::Event::PreloadSkipped,
+            speculation::Event::PreloadUsedNoEarlyResult,
+            speculation::Event::PreloadUsedWhilePending,
+            speculation::Event::PreloadMismatch,
+        ]
+        .map(|event| (event, speculation.count(event)))
+        .into_iter()
+        .filter(|(_, count)| *count > 0)
+        .collect()
+    }
+
+    // tx1 has a compute-unit limit above the early-execution cap: never executed early, only
+    // preloaded. Its real execution takes the untouched `shared` account, its own recipient and
+    // (unless the mint pays for both) its fee payer from the preload.
+    #[test_case(false, false; "trusted")]
+    #[test_case(true, false; "verified")]
+    #[test_case(false, true; "trusted_stale_fee_payer")]
+    #[test_case(true, true; "verified_stale_fee_payer")]
+    fn test_replay_pipeline_preload_without_early_result(verify: bool, same_payer: bool) {
+        agave_logger::setup();
+
+        let preloaded_samples = || {
+            solana_metrics::pipeline_metrics::REPLAY_TASK_DURATION_US
+                .with_label_values(&["blocked", "preloaded", "handle"])
+                .get_sample_count()
+        };
+        let preloaded_before = preloaded_samples();
+
+        let keys = SharedLockPairKeys::new();
+        let speculation = pipeline_matches_normal_replay(
+            || shared_lock_pair_with(&keys, 100_000_000, same_payer, Some(1_400_000)),
+            replay_pipeline_with_preload(verify),
+            false,
+            &[
+                &CheckPoint::BufferedOrDroppedTask(1),
+                &CheckPoint::Speculated(1),
+                &TestCheckPoint::AfterSpeculated,
+            ],
+            true,
+        );
+        assert_eq!(
+            preload_counts(&speculation),
+            [
+                (speculation::Event::Ineligible, 1),
+                (speculation::Event::Preloaded, 1),
+                (speculation::Event::PreloadUsedNoEarlyResult, 1),
+            ]
+        );
+        // The mint (tx0's fee payer) changed since tx1's preload: loaded again.
+        let accounts = if same_payer { 2 } else { 3 };
+        let expected = if verify {
+            PrefetchCounts {
+                hits: 0,
+                verified: accounts,
+                mismatches: 0,
+            }
+        } else {
+            PrefetchCounts {
+                hits: accounts,
+                verified: 0,
+                mismatches: 0,
+            }
+        };
+        assert_eq!(speculation.prefetch_counts(), expected);
+        if !verify {
+            assert!(preloaded_samples() > preloaded_before);
+        }
+    }
+
+    // The real execution takes the preload while the early execution is still running (held at
+    // `BeforeEarlyExecution` until task 1 was handled). The early execution then runs after task
+    // 1 was committed, so it is not processed (duplicate signature) and nothing is stored: its
+    // entry (`Executed`) is removed.
+    #[test]
+    fn test_replay_pipeline_preload_while_early_execution_runs() {
+        agave_logger::setup();
+
+        let keys = SharedLockPairKeys::new();
+        let speculation = pipeline_matches_normal_replay(
+            || shared_lock_pair_with(&keys, 100_000_000, false, None),
+            replay_pipeline_with_preload(false),
+            false,
+            &[
+                &CheckPoint::BufferedOrDroppedTask(1),
+                &CheckPoint::Preloaded(1),
+                &TestCheckPoint::AfterSpeculated,
+                &CheckPoint::TaskHandled(1),
+                &CheckPoint::BeforeEarlyExecution(1),
+            ],
+            true,
+        );
+        assert_eq!(
+            preload_counts(&speculation),
+            [
+                (speculation::Event::NotProcessed, 1),
+                (speculation::Event::Preloaded, 1),
+                (speculation::Event::PreloadUsedWhilePending, 1),
+            ]
+        );
+        assert_eq!(
+            speculation.prefetch_counts(),
+            PrefetchCounts {
+                hits: 3,
+                verified: 0,
+                mismatches: 0,
+            }
+        );
+    }
+
+    // Commit mode with preload on: the early result is committed as before; its preload unused.
+    #[test]
+    fn test_replay_pipeline_preload_commit_mode() {
+        agave_logger::setup();
+
+        let keys = SharedLockPairKeys::new();
+        let speculation = pipeline_matches_normal_replay(
+            || shared_lock_pair_with(&keys, 100_000_000, false, None),
+            replay_pipeline_with_preload(false),
+            true,
+            &[
+                &CheckPoint::BufferedOrDroppedTask(1),
+                &CheckPoint::Speculated(1),
+                &TestCheckPoint::AfterSpeculated,
+            ],
+            true,
+        );
+        assert_eq!(
+            preload_counts(&speculation),
+            [
+                (speculation::Event::Speculated, 1),
+                (speculation::Event::CommittedByVersion, 1),
+                (speculation::Event::Preloaded, 1),
+            ]
+        );
+        assert_eq!(speculation.prefetch_counts(), PrefetchCounts::default());
     }
 
     #[test_case(false; "trusted")]
@@ -5873,6 +6291,15 @@ mod tests {
             }
         };
 
+        // The task served by the prefetch is observed under `path="prefetched"`. Process-wide
+        // histogram, so other tests can only add to it: assert a lower bound.
+        let prefetched_samples = || {
+            solana_metrics::pipeline_metrics::REPLAY_TASK_DURATION_US
+                .with_label_values(&["blocked", "prefetched", "handle"])
+                .get_sample_count()
+        };
+        let prefetched_before = prefetched_samples();
+
         // tx0 changes the fee payer both pay with (the mint): tx1 loads it again, but takes the
         // untouched `shared` account and its own recipient (neither exists) from its early run.
         // The system program is a program: never taken.
@@ -5882,6 +6309,9 @@ mod tests {
             verify,
         );
         assert_eq!(speculation.prefetch_counts(), used(2));
+        if !verify {
+            assert!(prefetched_samples() > prefetched_before);
+        }
 
         let GenesisConfigInfo {
             genesis_config,
@@ -6061,6 +6491,22 @@ mod tests {
         ReplayTransaction,
         ReplayTransaction,
     ) {
+        shared_lock_pair_with(keys, tx0_lamports, same_payer, None)
+    }
+
+    /// `shared_lock_pair_on`, with tx1 requesting `tx1_compute_unit_limit` (a compute budget
+    /// instruction) if `Some`.
+    fn shared_lock_pair_with(
+        keys: &SharedLockPairKeys,
+        tx0_lamports: u64,
+        same_payer: bool,
+        tx1_compute_unit_limit: Option<u32>,
+    ) -> (
+        Arc<Bank>,
+        Arc<RwLock<BankForks>>,
+        ReplayTransaction,
+        ReplayTransaction,
+    ) {
         let GenesisConfigInfo {
             genesis_config,
             mint_keypair,
@@ -6078,10 +6524,15 @@ mod tests {
             other_payer
         };
         let [tx0, tx1] = [
-            (mint_keypair, keys.recipients[0], tx0_lamports),
-            (tx1_payer, keys.recipients[1], 100_000_000),
+            (mint_keypair, keys.recipients[0], tx0_lamports, None),
+            (
+                tx1_payer,
+                keys.recipients[1],
+                100_000_000,
+                tx1_compute_unit_limit,
+            ),
         ]
-        .map(|(payer, recipient, lamports)| {
+        .map(|(payer, recipient, lamports, compute_unit_limit)| {
             {
                 let mut tx = system_transaction::transfer(
                     payer,
@@ -6095,6 +6546,27 @@ mod tests {
                 for instruction in &mut tx.message.instructions {
                     instruction.program_id_index =
                         instruction.program_id_index.checked_add(1).unwrap();
+                }
+                if let Some(limit) = compute_unit_limit {
+                    // The compute budget program, read-only and unsigned (last), and a
+                    // SetComputeUnitLimit instruction (tag 2) before the transfer.
+                    let compute_budget: Pubkey = "ComputeBudget111111111111111111111111111111"
+                        .parse()
+                        .unwrap();
+                    tx.message.account_keys.push(compute_budget);
+                    tx.message.header.num_readonly_unsigned_accounts = tx
+                        .message
+                        .header
+                        .num_readonly_unsigned_accounts
+                        .checked_add(1)
+                        .unwrap();
+                    let mut instruction = tx.message.instructions[0].clone();
+                    instruction.program_id_index =
+                        u8::try_from(tx.message.account_keys.len().checked_sub(1).unwrap())
+                            .unwrap();
+                    instruction.accounts = vec![];
+                    instruction.data = [&[2u8][..], &limit.to_le_bytes()].concat();
+                    tx.message.instructions.insert(0, instruction);
                 }
                 ReplayTransaction::from(tx)
             }

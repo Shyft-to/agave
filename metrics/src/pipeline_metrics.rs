@@ -245,29 +245,81 @@ pub static EXECUTE_VM_CALLS_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
 /// compare `vm_*` across queues only after normalizing (e.g. per VM run with
 /// `agave_execute_vm_calls_total`, or per non-zero sample).
 ///
+/// `path`, how the handler ran the task:
+/// - `executed`: normal execution, nothing served by the replay pipeline's
+///   prefetch (verify-mode runs, which still read every account from
+///   accounts-db, count here).
+/// - `prefetched`: normal execution with at least one account served by the
+///   prefetch overlay (`agave_replay_prefetch_accounts_total{outcome="hit"}`).
+/// - `committed_early`: shadow-replay commit mode committed the task's proven
+///   early result instead of executing it, so `load`, `execute`,
+///   `validate_fees` and the `vm_*` parts are 0 and `handle` is the commit.
+///   `check` is 0 too: the commit re-runs the age/duplicate/nonce check
+///   without timing it, so that cost is in `untimed`. A commit that falls
+///   back to a normal execution is `executed`, and its failed attempt (batch
+///   preparation and the check) is also in that sample's `untimed`.
+/// - `preloaded` (`AGAVE_REPLAY_PRELOAD=1`): normal execution with at least
+///   one account served from the task's preload (no early result was ready).
+///
+/// Only blocked tasks are speculated or preloaded, so `idle` only has
+/// `executed` samples. All queue x path x part children are registered up
+/// front, so the impossible combinations export as all-zero series.
+///
 /// `part`, each from the task's own `ExecuteTimings` (every task starts from
-/// fresh timings) except `handle`:
+/// fresh timings) except `handle`, `untimed` and `decide`:
 /// - `handle`: wall time of the handler's work on the task: prepare the
 ///   batch, load/execute, commit, block cost check, vote send, priority-fee
 ///   cache update and the transaction-status batch. The handler's share of one
 ///   hop on a conflict chain (the rest is scheduler/channel hand-off).
-/// - `load`: `ExecuteTimingType::LoadUs`.
+/// - `check`: `CheckUs`, age (blockhash queue), duplicate (status cache),
+///   compute-budget and nonce checks before loading.
+/// - `validate_fees`: `ValidateFeesUs`, fee payer and nonce validation,
+///   including their accounts-db loads (not part of `load`).
+/// - `load`: `ExecuteTimingType::LoadUs`, loading the other accounts.
 /// - `execute`: `ExecuteTimingType::ExecuteUs` (SVM execution of the loaded
 ///   transaction, including program-cache work and the post-execution checks).
+/// - `program_cache`: `FilterExecutableUs` + `ProgramCacheUs`, the
+///   program-cache part of `execute`.
 /// - `process_message`: `execute_accessories.process_message_us`, the
 ///   instruction-processing part of `execute` (all instructions: builtins, VM
 ///   runs and CPIs). Not in Prometheus otherwise; only the legacy
 ///   `execute_accessories_process_message_us` datapoint reports it.
 /// - `vm_execute_inner`, `vm_serialize`, `vm_create`: `details.execute_us`,
 ///   `details.serialize_us`, `details.create_vm_us`.
+/// - `balances`: `CollectBalancesUs`, pre/post balance collection (only with a
+///   transaction-status sender, e.g. RPC or Geyser).
+/// - `store`: `StoreUs`, collecting and storing the accounts at commit.
+/// - `commit_other`: `UpdateStakesCacheUs` + `UpdateTransactionStatuses` +
+///   `CollectLogsUs`, the rest of the commit.
+/// - `costs`: `CheckBlockLimitsUs`, the transaction cost calculation for the
+///   block cost check.
+/// - `untimed`: `handle` minus `check`, `validate_fees`, `load`, `execute`,
+///   `balances`, `store`, `commit_other` and `costs` (saturating at 0): batch
+///   preparation, environment setup, the execution gate, the commit-result
+///   bookkeeping and, without the replay pipeline, the status/vote sends.
+/// - `decide`: wall time of shadow replay's per-task decision before the
+///   handler runs (taking the early result, the commit-by-value input check,
+///   which reads accounts-db, and building the prefetch). Outside `handle`,
+///   but on the conflict-chain critical path; 0 without shadow replay. The
+///   conflict analyzer's wait (`agave_replay_conflict_wait_duration_us`) ends
+///   after it, so it is already inside that wait: do not add both.
 ///
 /// `load`, `execute` and the `vm_*` parts are the same per-transaction values
 /// as `agave_execute_phase_duration_us` / `agave_execute_detail_duration_us`
 /// (a replay batch is one transaction under the unified scheduler); they are
-/// repeated here only to get the `queue` split.
+/// repeated here only to get the `queue`/`path` split.
 ///
-/// Caveats: parts are nested, not additive. `handle` >= `load` + `execute`, and
-/// `execute` >= `process_message` holds exactly per sample (the
+/// Caveats: `check`, `validate_fees`, `load`, `execute`, `balances`, `store`,
+/// `commit_other`, `costs` and `untimed` are additive and sum to `handle`
+/// (`untimed` reads up to ~11us high per sample, because each of the ~11
+/// underlying timer readings is truncated to whole microseconds; with the
+/// 10us smallest bucket, compare means). This holds for replay, which never
+/// limits program loading nor runs all-or-nothing batches; on those SVM
+/// early returns `load`/`execute` are not recorded and `program_cache` can
+/// exceed `execute`. The others are nested: `program_cache`
+/// and `process_message` are inside `execute`, the `vm_*` parts inside
+/// `process_message`, and `decide` is outside `handle`. `execute` >=
+/// `process_message` holds exactly per sample (the
 /// `process_message` timer runs inside the `execute` one; `execute` also
 /// covers program-cache work, building and dropping the invoke context, and
 /// the post-execution checks). Comparisons with the `vm_*` parts are only
@@ -284,9 +336,9 @@ pub static EXECUTE_VM_CALLS_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
 pub static REPLAY_TASK_DURATION_US: LazyLock<HistogramVec> = LazyLock::new(|| {
     register_histogram_vec(
         "agave_replay_task_duration_us",
-        "Per-transaction replay cost on unified-scheduler handlers, by dispatch queue and part, \
-         in microseconds",
-        &["queue", "part"],
+        "Per-transaction replay cost on unified-scheduler handlers, by dispatch queue, path and \
+         part, in microseconds",
+        &["queue", "path", "part"],
     )
 });
 
@@ -294,9 +346,13 @@ pub static REPLAY_TASK_DURATION_US: LazyLock<HistogramVec> = LazyLock::new(|| {
 /// `REPLAY_TASK_DURATION_CHILDREN`.
 pub const REPLAY_TASK_QUEUES: [&str; 2] = ["blocked", "idle"];
 
+/// `path` label values of `REPLAY_TASK_DURATION_US`, in the index order of
+/// `REPLAY_TASK_DURATION_CHILDREN`.
+pub const REPLAY_TASK_PATHS: [&str; 4] = ["executed", "prefetched", "committed_early", "preloaded"];
+
 /// `part` label values of `REPLAY_TASK_DURATION_US`, in the index order of
 /// `REPLAY_TASK_DURATION_CHILDREN`.
-pub const REPLAY_TASK_PARTS: [&str; 7] = [
+pub const REPLAY_TASK_PARTS: [&str; 16] = [
     "handle",
     "load",
     "execute",
@@ -304,16 +360,29 @@ pub const REPLAY_TASK_PARTS: [&str; 7] = [
     "vm_execute_inner",
     "vm_serialize",
     "vm_create",
+    "check",
+    "validate_fees",
+    "program_cache",
+    "balances",
+    "store",
+    "commit_other",
+    "costs",
+    "untimed",
+    "decide",
 ];
 
 /// `REPLAY_TASK_DURATION_US` children resolved once, indexed
-/// `[queue][part]` as in `REPLAY_TASK_QUEUES` / `REPLAY_TASK_PARTS`, so the
-/// per-transaction path observes without label hashing or registry locks.
+/// `[queue][path][part]` as in `REPLAY_TASK_QUEUES` / `REPLAY_TASK_PATHS` /
+/// `REPLAY_TASK_PARTS`, so the per-transaction path observes without label
+/// hashing or registry locks.
 pub static REPLAY_TASK_DURATION_CHILDREN: LazyLock<
-    [[Histogram; REPLAY_TASK_PARTS.len()]; REPLAY_TASK_QUEUES.len()],
+    [[[Histogram; REPLAY_TASK_PARTS.len()]; REPLAY_TASK_PATHS.len()]; REPLAY_TASK_QUEUES.len()],
 > = LazyLock::new(|| {
     REPLAY_TASK_QUEUES.map(|queue| {
-        REPLAY_TASK_PARTS.map(|part| REPLAY_TASK_DURATION_US.with_label_values(&[queue, part]))
+        REPLAY_TASK_PATHS.map(|path| {
+            REPLAY_TASK_PARTS
+                .map(|part| REPLAY_TASK_DURATION_US.with_label_values(&[queue, path, part]))
+        })
     })
 });
 
@@ -476,6 +545,25 @@ pub static SHADOW_REPLAY_ENABLED: LazyLock<prometheus::Gauge> = LazyLock::new(||
 /// - `commit_fallback`: proven committable, but the bank asked for a normal
 ///   execution at commit (e.g. the duplicate re-check failed); executed
 ///   normally and not compared.
+///
+/// Preload (`AGAVE_REPLAY_PRELOAD=1`, with the replay pipeline): a speculation
+/// thread loads a claimed task's account keys before its early execution, so
+/// the real execution can take those unchanged by version when no early result
+/// is ready:
+/// - `preloaded`: a preload was stored;
+/// - `preload_skipped`: not preloaded, the session's preload byte budget was spent;
+/// - `preload_used_no_early_result` / `preload_used_while_pending`: a real
+///   execution took accounts from the preload, with no early result (e.g.
+///   ineligible) / while the speculation thread was still working on the task
+///   (usually its early execution running; any early result is discarded);
+/// - `preload_mismatch`: verify mode, accounts from a preload that differed from
+///   accounts-db (also counted in `agave_replay_prefetch_accounts_total`). Must
+///   stay 0.
+///
+/// With preload on, the early execution reuses the versions read before the
+/// preload (older than without it), so `stale_*` may rise and `valid_*` /
+/// `committed_by_version` fall slightly; compare preload on/off on the
+/// `preload_*` events and replay latency, not on those.
 pub static SHADOW_REPLAY_TOTAL: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
     crate::prometheus_metrics::register_int_counter_vec(
         "agave_shadow_replay_total",
@@ -1188,19 +1276,21 @@ mod tests {
             child.inc_by(0);
         }
 
-        // Resolves all queue x part children of the replay task histogram.
-        for (queue, children) in REPLAY_TASK_QUEUES
+        // Resolves all queue x path x part children of the replay task histogram.
+        for (queue, by_path) in REPLAY_TASK_QUEUES
             .iter()
             .zip(REPLAY_TASK_DURATION_CHILDREN.iter())
         {
-            for (part, child) in REPLAY_TASK_PARTS.iter().zip(children.iter()) {
-                child.observe(0.0);
-                assert_eq!(
-                    REPLAY_TASK_DURATION_US
-                        .with_label_values(&[queue, part])
-                        .get_sample_count(),
-                    child.get_sample_count()
-                );
+            for (path, children) in REPLAY_TASK_PATHS.iter().zip(by_path.iter()) {
+                for (part, child) in REPLAY_TASK_PARTS.iter().zip(children.iter()) {
+                    child.observe(0.0);
+                    assert_eq!(
+                        REPLAY_TASK_DURATION_US
+                            .with_label_values(&[queue, path, part])
+                            .get_sample_count(),
+                        child.get_sample_count()
+                    );
+                }
             }
         }
     }
