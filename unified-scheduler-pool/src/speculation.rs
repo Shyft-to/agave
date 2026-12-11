@@ -67,9 +67,9 @@ use {
         transaction_execution::{
             LoadedInputs, PrefetchCounts, PrefetchedAccounts, TransactionEffects,
             enable_committed_effects_capture, is_speculation_candidate, loaded_inputs_unchanged,
-            program_inputs, set_committed_effects_wanted, start_loaded_inputs_capture,
-            take_committed_effects, take_loaded_inputs, transaction_effects,
-            upgradeable_program_data,
+            preload_account_keys, program_inputs, set_committed_effects_wanted,
+            start_loaded_inputs_capture, take_committed_effects, take_loaded_inputs,
+            transaction_effects, upgradeable_program_data,
         },
     },
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
@@ -79,7 +79,7 @@ use {
     solana_unified_scheduler_logic::{OrderedTaskId, Task},
     std::{
         collections::{HashMap, HashSet},
-        fmt,
+        fmt, mem,
         sync::{
             Arc, Mutex, MutexGuard, PoisonError, Weak,
             atomic::{AtomicBool, AtomicU64, Ordering},
@@ -333,9 +333,14 @@ pub(crate) enum Event {
     CommittedByVersion,
     CommittedByValue,
     CommitFallback,
+    Preloaded,
+    PreloadSkipped,
+    PreloadUsedNoEarlyResult,
+    PreloadUsedWhilePending,
+    PreloadMismatch,
 }
 
-const EVENT_COUNT: usize = 24;
+const EVENT_COUNT: usize = 29;
 
 impl Event {
     fn label(self) -> &'static str {
@@ -364,6 +369,11 @@ impl Event {
             Self::CommittedByVersion => "committed_by_version",
             Self::CommittedByValue => "committed_by_value",
             Self::CommitFallback => "commit_fallback",
+            Self::Preloaded => "preloaded",
+            Self::PreloadSkipped => "preload_skipped",
+            Self::PreloadUsedNoEarlyResult => "preload_used_no_early_result",
+            Self::PreloadUsedWhilePending => "preload_used_while_pending",
+            Self::PreloadMismatch => "preload_mismatch",
         }
     }
 }
@@ -591,13 +601,59 @@ fn is_usable(valid: bool, matched: Option<bool>, same_inputs: Option<bool>) -> b
     matched == Some(true) && (valid || same_inputs == Some(true))
 }
 
+/// Preload (`AGAVE_REPLAY_PRELOAD=1`, with the replay pipeline): a blocked
+/// task's account keys loaded early, without executing it (see
+/// `preload_account_keys`), so its real execution can take those proven
+/// unchanged by version ([`prefetch_set`], the same rule as the prefetch from an
+/// early result) even when no early result is ready: an ineligible task (e.g.
+/// a compute-unit limit above the cap), a refused one, or one whose early
+/// execution is still running. The versions are read BEFORE the loads (see the
+/// module doc).
+#[derive(Debug)]
+pub(crate) struct Preload {
+    /// The account keys, then the implicit read locks.
+    lock_set: Vec<Pubkey>,
+    /// How many of `lock_set` are account keys.
+    account_keys_len: usize,
+    /// Versions of `lock_set`, read before loading anything.
+    versions: Vec<u64>,
+    /// Sorted by address (see `preload_account_keys`).
+    accounts: LoadedInputs,
+    /// The bank they were loaded from.
+    bank_id: BankId,
+}
+
+/// A preload copies at most this many bytes of account data (plus the one
+/// account that crosses it).
+pub(crate) const PRELOAD_MAX_DATA_BYTES: usize = 1 << 20;
+/// Preloads of one session copy at most about this many bytes of account data in
+/// total; later tasks of the session are not preloaded (`preload_skipped`).
+pub(crate) const SESSION_PRELOAD_MAX_DATA_BYTES: u64 = 64 << 20;
+
 #[derive(Debug)]
 enum Entry {
-    /// The early execution is running.
-    Pending,
+    /// The early execution (and its preload, if any) is running; holds the
+    /// preload once it is stored.
+    Pending(Option<Box<Preload>>),
     Done(Box<SpeculativeResult>),
+    /// No early result (ineligible, refused, ...), but a preload.
+    Preloaded(Box<Preload>),
     /// The real execution started; a late early execution is discarded.
     Executed,
+}
+
+/// What a real execution takes from the table.
+#[derive(Debug)]
+enum Taken {
+    Result(Box<SpeculativeResult>),
+    /// `early_running`: the speculation thread was still working on the task
+    /// (its early execution running, or about to finish without one); any
+    /// early result is discarded.
+    Preload {
+        preload: Box<Preload>,
+        early_running: bool,
+    },
+    Nothing,
 }
 
 /// State shared by a scheduler's threads for the current session.
@@ -608,6 +664,9 @@ pub(crate) struct Speculation {
     /// execution; taken by the handler that executes it. Cleared every session.
     unblocked: Mutex<HashMap<TaskKey, Instant>>,
     cancelled: AtomicBool,
+    /// Preload: account data bytes preloaded this session (see
+    /// `SESSION_PRELOAD_MAX_DATA_BYTES`). Reset every session.
+    preloaded_bytes: AtomicU64,
     counts: [AtomicU64; EVENT_COUNT],
     /// Replay pipeline: prefetched accounts by outcome, as in
     /// `agave_replay_prefetch_accounts_total` (hit, verified, mismatch).
@@ -632,6 +691,7 @@ impl Speculation {
             table: Mutex::default(),
             unblocked: Mutex::default(),
             cancelled: AtomicBool::new(false),
+            preloaded_bytes: AtomicU64::new(0),
             counts: std::array::from_fn(|_| AtomicU64::new(0)),
             prefetch_counts: std::array::from_fn(|_| AtomicU64::new(0)),
             #[cfg(test)]
@@ -720,40 +780,87 @@ impl Speculation {
         let mut table = self.table();
         match table.get(&key) {
             None => {
-                table.insert(key, Entry::Pending);
+                table.insert(key, Entry::Pending(None));
                 true
             }
             Some(Entry::Executed) => {
                 table.remove(&key);
                 false
             }
-            Some(Entry::Pending | Entry::Done(_)) => false,
+            Some(Entry::Pending(_) | Entry::Done(_) | Entry::Preloaded(_)) => false,
         }
     }
 
-    /// Speculation thread: stores the early result (or, with `None`, gives
-    /// up). True if it was stored, i.e. the real execution has not started.
-    fn finish(&self, key: TaskKey, result: Option<Box<SpeculativeResult>>) -> bool {
+    /// Speculation thread: stores the preload of a task it claimed with
+    /// [`Self::begin`]. Gives the preload back if the real execution already
+    /// started (the entry is no longer `Pending(None)`), for the caller to drop
+    /// outside the table lock.
+    fn set_preload(&self, key: TaskKey, preload: Box<Preload>) -> Result<(), Box<Preload>> {
         let mut table = self.table();
-        match (table.remove(&key), result) {
-            (Some(Entry::Pending), Some(result)) => {
-                table.insert(key, Entry::Done(result));
-                true
+        match table.get_mut(&key) {
+            Some(Entry::Pending(slot @ None)) => {
+                *slot = Some(preload);
+                Ok(())
             }
-            _ => false,
+            _ => Err(preload),
         }
     }
 
-    /// Handler thread, before the real execution: takes the early result, if
-    /// it is done, and makes any later one be discarded.
-    fn take_for_execution(&self, key: TaskKey) -> Option<Box<SpeculativeResult>> {
+    /// Speculation thread: stores the early result or, with `None`, gives up,
+    /// keeping the preload if any (`Preloaded`). True if the early result was
+    /// stored, i.e. the real execution has not started. What it replaces is
+    /// dropped after the table lock is released.
+    fn finish(&self, key: TaskKey, result: Option<Box<SpeculativeResult>>) -> bool {
+        // Dropped after the lock is released.
+        let mut displaced_preload = None;
+        let mut displaced_entry = None;
+        let mut unstored_result = None;
+        let stored = {
+            let mut table = self.table();
+            match (table.remove(&key), result) {
+                (Some(Entry::Pending(preload)), Some(result)) => {
+                    table.insert(key, Entry::Done(result));
+                    displaced_preload = preload;
+                    true
+                }
+                (Some(Entry::Pending(Some(preload))), None) => {
+                    table.insert(key, Entry::Preloaded(preload));
+                    false
+                }
+                (removed, result) => {
+                    displaced_entry = removed;
+                    unstored_result = result;
+                    false
+                }
+            }
+        };
+        drop((displaced_preload, displaced_entry, unstored_result));
+        stored
+    }
+
+    /// Handler thread, before the real execution: takes the early result if it
+    /// is done, else the preload if there is one, and makes any later early
+    /// result be discarded.
+    fn take_for_execution(&self, key: TaskKey) -> Taken {
         let mut table = self.table();
         match table.insert(key, Entry::Executed) {
             Some(Entry::Done(result)) => {
                 table.remove(&key);
-                Some(result)
+                Taken::Result(result)
             }
-            _ => None,
+            Some(Entry::Preloaded(preload)) => {
+                table.remove(&key);
+                Taken::Preload {
+                    preload,
+                    early_running: false,
+                }
+            }
+            // `Executed` stays: the running early execution is discarded when it finishes.
+            Some(Entry::Pending(Some(preload))) => Taken::Preload {
+                preload,
+                early_running: true,
+            },
+            _ => Taken::Nothing,
         }
     }
 }
@@ -796,6 +903,16 @@ impl Speculated {
     }
 }
 
+/// What a handler takes before a real execution (see
+/// [`HandlerSpeculation::before_execution`]): the early result, if one is done,
+/// else the accounts the real execution may take from the task's preload.
+#[derive(Default)]
+pub(crate) struct BeforeExecution {
+    pub(crate) speculated: Option<Speculated>,
+    /// Preload: proven-unchanged accounts, sorted; only without `speculated`.
+    pub(crate) preload: Option<PrefetchedAccounts>,
+}
+
 /// An early result and the matching real one, to compare off the handlers.
 pub(crate) struct CompareJob {
     task: Task,
@@ -816,6 +933,8 @@ pub(crate) fn new_speculation(
     commit: Option<Recording>,
     // Replay pipeline: whether real executions take prefetched accounts.
     prefetch: bool,
+    // Preload (`AGAVE_REPLAY_PRELOAD`): only effective with `prefetch`.
+    preload: bool,
 ) -> (
     Arc<Speculation>,
     SchedulerSpeculation,
@@ -850,6 +969,7 @@ pub(crate) fn new_speculation(
             acks: ack_sender,
             max_idle_sleep: max_idle_sleep.max(MIN_IDLE_SLEEP),
             commit,
+            preload: preload && prefetch,
         },
     )
 }
@@ -951,8 +1071,11 @@ impl SchedulerSpeculation {
 
     /// After the session's result was sent: forgets the session's results.
     pub(crate) fn reset_for_next_session(&self) {
-        self.shared.table().clear();
+        // Dropped after the lock is released (preloads can be large).
+        let table = mem::take(&mut *self.shared.table());
+        drop(table);
         self.shared.unblocked().clear();
+        self.shared.preloaded_bytes.store(0, Ordering::Relaxed);
         self.shared.cancelled.store(false, Ordering::Relaxed);
     }
 }
@@ -1003,7 +1126,7 @@ impl HandlerSpeculation {
         task: &Task,
         blocked: bool,
         bank: &Bank,
-    ) -> Option<Speculated> {
+    ) -> BeforeExecution {
         // Discard anything a commit outside the handler loop left behind.
         drop(take_committed_effects());
         // Stop an input capture left running (e.g. by a panic).
@@ -1012,10 +1135,23 @@ impl HandlerSpeculation {
         // set for every task, so no previous setting carries over.
         set_committed_effects_wanted(false);
         if !blocked {
-            return None;
+            return BeforeExecution::default();
         }
         let key = task_key(task);
-        let mut result = self.shared.take_for_execution(key)?;
+        let mut result = match self.shared.take_for_execution(key) {
+            Taken::Result(result) => result,
+            Taken::Preload {
+                preload,
+                early_running,
+            } => {
+                self.shared.unblocked().remove(&key);
+                return BeforeExecution {
+                    speculated: None,
+                    preload: self.preload_prefetch(&preload, early_running, bank),
+                };
+            }
+            Taken::Nothing => return BeforeExecution::default(),
+        };
         let changed = self
             .shared
             .versions
@@ -1042,15 +1178,60 @@ impl HandlerSpeculation {
                     .filter(|prefetch| !prefetch.is_empty());
             }
         }
-        Some(Speculated {
-            result,
-            valid,
-            unblocked_at,
-            real_start: Instant::now(),
-            commit,
-            commit_by,
-            prefetch,
-        })
+        BeforeExecution {
+            speculated: Some(Speculated {
+                result,
+                valid,
+                unblocked_at,
+                real_start: Instant::now(),
+                commit,
+                commit_by,
+                prefetch,
+            }),
+            preload: None,
+        }
+    }
+
+    /// Preload: the accounts the real execution may take from `preload`, by the
+    /// same rule as the prefetch from an early result ([`prefetch_set`]): account
+    /// keys unchanged by version, not programs, loaded from this bank. Called
+    /// while the task holds all its locks. `None` if nothing qualifies.
+    fn preload_prefetch(
+        &self,
+        preload: &Preload,
+        early_running: bool,
+        bank: &Bank,
+    ) -> Option<PrefetchedAccounts> {
+        if !self.prefetch || preload.bank_id != bank.bank_id() {
+            return None;
+        }
+        let changed = self
+            .shared
+            .versions
+            .changed(&preload.lock_set, &preload.versions);
+        let prefetch = prefetch_set(
+            &preload.lock_set,
+            &changed,
+            preload.account_keys_len,
+            &preload.accounts,
+        );
+        if prefetch.is_empty() {
+            return None;
+        }
+        self.shared.record(if early_running {
+            Event::PreloadUsedWhilePending
+        } else {
+            Event::PreloadUsedNoEarlyResult
+        });
+        Some(prefetch)
+    }
+
+    /// Preload: counts the accounts of a preloaded prefetch that verify mode
+    /// found different from accounts-db. Called after the task is handed back.
+    pub(crate) fn record_preload_mismatches(&self, mismatches: u64) {
+        if mismatches > 0 {
+            self.shared.record_n(Event::PreloadMismatch, mismatches);
+        }
     }
 
     /// Commit mode: takes the output out of `result` if it may be committed.
@@ -1156,6 +1337,9 @@ pub(crate) struct Speculator {
     max_idle_sleep: Duration,
     /// Commit mode: record as replay does, and keep the whole output.
     commit: Option<Recording>,
+    /// Preload each claimed task's accounts before its early execution (see
+    /// [`Preload`]).
+    preload: bool,
 }
 
 impl Speculator {
@@ -1225,15 +1409,44 @@ impl Speculator {
             return Event::TooLate;
         }
         let transaction = task.transaction();
+        // Preload: versions read BEFORE the preload's loads, and reused by the early execution
+        // below (still before its own loads). Sound, but older than reading them right before
+        // the early execution, so with preload on more early results are judged stale.
+        let mut preloaded = None;
+        if self.preload {
+            let (lock_set, account_keys_len) = lock_set(transaction);
+            let versions = self.shared.versions.read(&lock_set);
+            if !self.preload(
+                task,
+                transaction,
+                bank,
+                &lock_set,
+                account_keys_len,
+                &versions,
+            ) {
+                // The real execution took the entry; `finish` removes its `Executed` marker.
+                self.shared.finish(key, None);
+                return Event::TooLate;
+            }
+            if self.shared.cancelled.load(Ordering::Relaxed) {
+                self.shared.finish(key, None);
+                return Event::Cancelled;
+            }
+            preloaded = Some((lock_set, account_keys_len, versions));
+        }
         if !is_speculation_candidate(bank, transaction, MAX_SPECULATIVE_COMPUTE_UNIT_LIMIT) {
             self.shared.finish(key, None);
             return Event::Ineligible;
         }
 
         // Read the versions BEFORE anything is loaded (see the module doc).
-        let (lock_set, account_keys_len) = lock_set(transaction);
-        let versions = self.shared.versions.read(&lock_set);
+        let (lock_set, account_keys_len, versions) = preloaded.unwrap_or_else(|| {
+            let (lock_set, account_keys_len) = lock_set(transaction);
+            let versions = self.shared.versions.read(&lock_set);
+            (lock_set, account_keys_len, versions)
+        });
 
+        sleepless_testing::at(CheckPoint::BeforeEarlyExecution(task.task_id()));
         let batch = bank.prepare_unlocked_batch_from_single_tx(transaction);
         let recording = self.commit.unwrap_or_default();
         let start = Instant::now();
@@ -1279,6 +1492,55 @@ impl Speculator {
             Event::Speculated
         } else {
             Event::TooLate
+        }
+    }
+
+    /// Preloads `task`'s account keys, if it is a candidate (no vote, no loader key, a known
+    /// compute budget) and this session's preload budget is not spent, and stores them in its
+    /// entry (claimed with `begin`). `lock_set`/`versions` must have been read before. False if
+    /// the real execution took the entry meanwhile.
+    fn preload(
+        &self,
+        task: &Task,
+        transaction: &impl TransactionWithMeta,
+        bank: &Bank,
+        lock_set: &[Pubkey],
+        account_keys_len: usize,
+        versions: &[u64],
+    ) -> bool {
+        if !is_speculation_candidate(bank, transaction, u32::MAX) {
+            return true;
+        }
+        if self.shared.preloaded_bytes.load(Ordering::Relaxed) >= SESSION_PRELOAD_MAX_DATA_BYTES {
+            self.shared.record(Event::PreloadSkipped);
+            return true;
+        }
+        let Some((accounts, data_bytes)) =
+            preload_account_keys(bank, transaction, PRELOAD_MAX_DATA_BYTES, || {
+                self.shared.cancelled.load(Ordering::Relaxed)
+            })
+        else {
+            return true;
+        };
+        self.shared.preloaded_bytes.fetch_add(
+            u64::try_from(data_bytes).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        let preload = Box::new(Preload {
+            lock_set: lock_set.to_vec(),
+            account_keys_len,
+            versions: versions.to_vec(),
+            accounts,
+            bank_id: bank.bank_id(),
+        });
+        match self.shared.set_preload(task_key(task), preload) {
+            Ok(()) => {
+                self.shared.record(Event::Preloaded);
+                sleepless_testing::at(CheckPoint::Preloaded(task.task_id()));
+                true
+            }
+            // Dropped here, outside the table lock.
+            Err(_preload) => false,
         }
     }
 
@@ -1330,7 +1592,7 @@ impl Speculator {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use {super::*, std::assert_matches};
 
     #[test]
     fn test_account_versions() {
@@ -1684,9 +1946,9 @@ mod tests {
         let key = task_key(&dummy_task(0));
         assert!(speculation.begin(key));
         assert!(speculation.finish(key, Some(dummy_result())));
-        assert!(speculation.take_for_execution(key).is_some());
+        assert_matches!(speculation.take_for_execution(key), Taken::Result(_));
         // Taken once only.
-        assert!(speculation.take_for_execution(key).is_none());
+        assert_matches!(speculation.take_for_execution(key), Taken::Nothing);
     }
 
     #[test]
@@ -1694,12 +1956,12 @@ mod tests {
         let speculation = Speculation::new(Arc::new(AccountVersions::new(4)));
         // Real execution before the early one starts: the early one is skipped.
         let key = task_key(&dummy_task(0));
-        assert!(speculation.take_for_execution(key).is_none());
+        assert_matches!(speculation.take_for_execution(key), Taken::Nothing);
         assert!(!speculation.begin(key));
         // Real execution while the early one runs: its result is discarded.
         let key = task_key(&dummy_task(1));
         assert!(speculation.begin(key));
-        assert!(speculation.take_for_execution(key).is_none());
+        assert_matches!(speculation.take_for_execution(key), Taken::Nothing);
         assert!(!speculation.finish(key, Some(dummy_result())));
         assert!(speculation.table().is_empty());
     }
@@ -1710,8 +1972,107 @@ mod tests {
         let (task, other) = (dummy_task(7), dummy_task(7));
         assert!(speculation.begin(task_key(&task)));
         assert!(speculation.finish(task_key(&task), Some(dummy_result())));
-        assert!(speculation.take_for_execution(task_key(&other)).is_none());
-        assert!(speculation.take_for_execution(task_key(&task)).is_some());
+        assert_matches!(
+            speculation.take_for_execution(task_key(&other)),
+            Taken::Nothing
+        );
+        assert_matches!(
+            speculation.take_for_execution(task_key(&task)),
+            Taken::Result(_)
+        );
+    }
+
+    fn dummy_preload() -> Box<Preload> {
+        Box::new(Preload {
+            lock_set: vec![],
+            account_keys_len: 0,
+            versions: vec![],
+            accounts: vec![],
+            bank_id: BankId::new(0),
+        })
+    }
+
+    #[test]
+    fn test_table_preload() {
+        let speculation = Speculation::new(Arc::new(AccountVersions::new(4)));
+        let tasks: Vec<_> = (0..4).map(dummy_task).collect();
+        let keys: Vec<_> = tasks.iter().map(task_key).collect();
+
+        // An early result supersedes the preload.
+        assert!(speculation.begin(keys[0]));
+        assert!(speculation.set_preload(keys[0], dummy_preload()).is_ok());
+        assert!(speculation.finish(keys[0], Some(dummy_result())));
+        assert_matches!(speculation.take_for_execution(keys[0]), Taken::Result(_));
+
+        // No early result (e.g. ineligible): the preload is kept, then taken.
+        assert!(speculation.begin(keys[1]));
+        assert!(speculation.set_preload(keys[1], dummy_preload()).is_ok());
+        assert!(!speculation.finish(keys[1], None));
+        assert_matches!(
+            speculation.take_for_execution(keys[1]),
+            Taken::Preload {
+                early_running: false,
+                ..
+            }
+        );
+
+        // Taken while the early execution runs: the late result is discarded (`too_late`).
+        assert!(speculation.begin(keys[2]));
+        assert!(speculation.set_preload(keys[2], dummy_preload()).is_ok());
+        assert_matches!(
+            speculation.take_for_execution(keys[2]),
+            Taken::Preload {
+                early_running: true,
+                ..
+            }
+        );
+        assert!(!speculation.finish(keys[2], Some(dummy_result())));
+
+        // Taken during the preload: the preload is given back, never stored over `Executed`.
+        assert!(speculation.begin(keys[3]));
+        assert_matches!(speculation.take_for_execution(keys[3]), Taken::Nothing);
+        assert!(speculation.set_preload(keys[3], dummy_preload()).is_err());
+        assert!(!speculation.finish(keys[3], None));
+
+        // Nothing is left behind.
+        assert!(speculation.table().is_empty());
+        // A second preload of the same task is refused.
+        assert!(speculation.begin(keys[0]));
+        assert!(speculation.set_preload(keys[0], dummy_preload()).is_ok());
+        assert!(speculation.set_preload(keys[0], dummy_preload()).is_err());
+    }
+
+    #[test]
+    fn test_preload_account_keys() {
+        use solana_runtime_transaction::runtime_transaction::ReplayTransaction;
+        let genesis = solana_runtime::genesis_utils::create_genesis_config(1_000_000_000);
+        let bank = Bank::new_for_tests(&genesis.genesis_config);
+        let mint = genesis.mint_keypair;
+        let missing = Pubkey::new_unique();
+        let transaction = ReplayTransaction::from(solana_system_transaction::transfer(
+            &mint,
+            &missing,
+            1,
+            genesis.genesis_config.hash(),
+        ));
+
+        let (accounts, data_bytes) =
+            preload_account_keys(&bank, &transaction, PRELOAD_MAX_DATA_BYTES, || false).unwrap();
+        // Sorted, deduplicated, the missing account kept as `None`, the program id skipped.
+        assert!(accounts.is_sorted_by_key(|(address, _)| *address));
+        let mint_address = transaction.static_account_keys()[0];
+        let mut expected = vec![
+            (mint_address, bank.get_account(&mint_address)),
+            (missing, None),
+        ];
+        expected.sort_by_key(|(address, _)| *address);
+        assert_eq!(accounts, expected);
+        assert_eq!(data_bytes, 0);
+
+        // Cancelled: nothing.
+        assert!(
+            preload_account_keys(&bank, &transaction, PRELOAD_MAX_DATA_BYTES, || true).is_none()
+        );
     }
     #[test]
     fn test_speculation_threads() {
