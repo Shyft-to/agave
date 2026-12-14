@@ -35,7 +35,9 @@
 //! also covers the program data of every LoaderV3 program among the account
 //! keys, which the SVM loads implicitly and which may be outside the lock set:
 //! by its program's version, plus its contents for a commit by value (see
-//! [`commit_decision`]).
+//! [`commit_decision`]). A commit by value re-reads only the inputs not
+//! proven unchanged by version ([`by_value_inputs`]), which relies on
+//! `version_bump_set` being complete per account, as the prefetch does.
 //!
 //! Prefetch (replay pipeline, `AGAVE_REPLAY_PIPELINE=1`): when an early result
 //! is not committed, the real execution takes from it the accounts proven
@@ -470,7 +472,9 @@ pub(crate) enum CommitBy {
 ///   outside the lock set is refused;
 /// - `inputs_unchanged`: whether every loaded account, program data
 ///   included, still has the loaded contents (called last, it loads
-///   accounts).
+///   accounts). The caller may skip re-reading inputs proven unchanged by
+///   version (see [`by_value_inputs`]): that relies on `version_bump_set`
+///   being complete per account, as a commit by version and the prefetch do.
 ///
 /// The caller also checks that the result was produced on the same bank; the
 /// bank re-checks age, status cache and nonce at commit.
@@ -519,6 +523,36 @@ pub(crate) fn commit_decision(
         }
     }
     inputs_unchanged().then_some(CommitBy::Value)
+}
+
+/// Commit by value: the inputs whose contents must still be compared with the
+/// bank (see `commit_decision`'s `inputs_unchanged`). Of `inputs`, those NOT
+/// proven unchanged by version: an input is skipped only if its address is in
+/// `lock_set` and no occurrence of it there changed version (`changed`, as for
+/// [`commit_decision`]; more conservative than `commit_decision`'s own lookup,
+/// which uses the first occurrence). Inputs outside the lock set (LoaderV3
+/// program data under `loaderv3_programdata_size_floor`) and changed ones are
+/// kept.
+///
+/// Sound for the same reason as a commit by version, per account: the versions
+/// were read before the early execution loaded anything, and every commit
+/// bumps what it may have changed (`version_bump_set`) before its locks are
+/// released, so an unchanged version means the loaded contents are still the
+/// bank's. Called while the task holds all its locks.
+fn by_value_inputs(lock_set: &[Pubkey], changed: &[bool], inputs: &LoadedInputs) -> LoadedInputs {
+    let proven_unchanged = |address: &Pubkey| {
+        let mut occurrences = lock_set
+            .iter()
+            .zip(changed)
+            .filter(|(locked, _)| *locked == address)
+            .peekable();
+        occurrences.peek().is_some() && occurrences.all(|(_, changed)| !changed)
+    };
+    inputs
+        .iter()
+        .filter(|(address, _)| !proven_unchanged(address))
+        .cloned()
+        .collect()
 }
 
 /// Replay pipeline: the accounts the real execution may take from the early
@@ -1252,7 +1286,16 @@ impl HandlerSpeculation {
             result.account_keys_len,
             &programs,
             || inputs.map(upgradeable_program_data).unwrap_or_default(),
-            || inputs.is_some_and(|inputs| loaded_inputs_unchanged(bank, inputs)),
+            // Only the inputs not proven unchanged by version are re-read; the guard that inputs
+            // were captured (non-empty) stays on the original inputs above.
+            || {
+                inputs.is_some_and(|inputs| {
+                    loaded_inputs_unchanged(
+                        bank,
+                        &by_value_inputs(&result.lock_set, changed, inputs),
+                    )
+                })
+            },
         )?;
         result.output.take().map(|(output, _)| (output, by))
     }
@@ -1749,6 +1792,72 @@ mod tests {
         assert_eq!(
             commit_decision(&lock_set, &[false; 3], 3, &[], unused, || true),
             None
+        );
+    }
+
+    #[test]
+    fn test_by_value_inputs() {
+        let [payer, other, program, implicit, programdata, twice] =
+            [0; 6].map(|_| Pubkey::new_unique());
+        // The filter only looks at addresses; one kept input carries a real account, to check
+        // that values are passed through as captured.
+        let genesis_config =
+            solana_runtime::genesis_utils::create_genesis_config(1_000_000_000).genesis_config;
+        let bank = Bank::new_for_tests(&genesis_config);
+        let mint = *genesis_config
+            .accounts
+            .iter()
+            .find(|(_, account)| !account.executable && account.lamports > 0)
+            .unwrap()
+            .0;
+        let payer_account = bank.get_account(&mint);
+        assert!(payer_account.is_some());
+        let mut inputs: LoadedInputs = [payer, other, program, implicit, programdata, twice]
+            .map(|address| (address, None))
+            .to_vec();
+        inputs[0].1 = payer_account.clone();
+        inputs.sort_by_key(|(address, _)| *address);
+        // Account keys, then implicit read locks; `twice` appears twice with mixed flags.
+        let lock_set = [payer, other, program, twice, implicit, twice];
+        let changed = [true, false, false, false, false, true];
+        let kept: Vec<Pubkey> = by_value_inputs(&lock_set, &changed, &inputs)
+            .into_iter()
+            .map(|(address, _)| address)
+            .collect();
+        let mut expected = vec![
+            // (b) changed by version.
+            payer,
+            // (a) outside the lock set (program data under the size floor).
+            programdata,
+            // (d) one of its occurrences changed.
+            twice,
+        ];
+        expected.sort();
+        // (c) unchanged account keys (`other`, `program`) and implicit read locks are skipped.
+        assert_eq!(kept, expected);
+        // Values are kept as captured.
+        let kept_inputs = by_value_inputs(&lock_set, &changed, &inputs);
+        assert!(kept_inputs.iter().all(|kept| inputs.contains(kept)));
+        assert_eq!(
+            kept_inputs
+                .iter()
+                .find(|(address, _)| *address == payer)
+                .map(|(_, account)| account.clone()),
+            Some(payer_account)
+        );
+        // Nothing changed: nothing to re-read except inputs outside the lock set.
+        assert_eq!(
+            by_value_inputs(&lock_set, &[false; 6], &inputs)
+                .into_iter()
+                .map(|(address, _)| address)
+                .collect::<Vec<_>>(),
+            vec![programdata]
+        );
+        // Mismatched lengths: `zip` stops early, so nothing beyond `changed` is ever proven.
+        assert!(
+            by_value_inputs(&lock_set, &[false; 2], &inputs)
+                .iter()
+                .any(|(address, _)| *address == program)
         );
     }
 
