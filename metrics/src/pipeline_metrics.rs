@@ -497,8 +497,15 @@ pub static SHADOW_REPLAY_ENABLED: LazyLock<prometheus::Gauge> = LazyLock::new(||
 /// - `cancelled`: skipped because its block was already ending;
 /// - `too_late`: the real execution started before the speculation could
 ///   start or finish; the result is discarded;
+/// - `too_late_after_start`: counted in addition to `too_late` when the
+///   speculation had already started (preloading or executing) when the real
+///   execution took the task; `too_late` minus this is the requests a
+///   speculation thread had not taken yet;
 /// - `ineligible`: vote transaction, a loader among its accounts, or a
 ///   compute-unit limit above the cap (see `is_speculation_candidate`);
+/// - `ineligible_cu_limit`: counted in addition to `ineligible` when the
+///   compute-unit limit cap (`MAX_SPECULATIVE_COMPUTE_UNIT_LIMIT`, 400k) is
+///   the only reason;
 /// - `refused`: the bank no longer admitted execution (being retired);
 /// - `cache_miss`: a program it needs was not in the program cache (early
 ///   executions never load programs);
@@ -610,6 +617,80 @@ pub static SHADOW_REPLAY_READY_LEAD_US: LazyLock<Histogram> = LazyLock::new(|| {
     register_histogram(
         "agave_shadow_replay_ready_lead_us",
         "How long a usable shadow result was ready before the real execution, in microseconds",
+    )
+});
+
+/// Shadow replay: per task dispatched as blocked (the tasks offered for an
+/// early execution), where its early execution stood when its real execution
+/// started, labeled by `outcome`. Counted once per blocked task, in
+/// `HandlerSpeculation::before_execution`, so the outcomes sum to the blocked
+/// tasks handled with shadow replay on:
+/// - `commit_ready`: the early result was proven committable (commit mode);
+/// - `stale_values`: commit mode only. The early result was taken, and the
+///   by-value check ran and found an input whose contents changed since the
+///   early execution loaded it: a real data dependency on an earlier
+///   transaction of the block (e.g. a swap on the same pool). What chaining
+///   early executions on each other's results would target;
+/// - `stale_other`: the early result was taken and is stale by version, but is
+///   not `stale_values`. Without commit mode every stale result lands here; in
+///   commit mode a changed program or implicit read lock, program data not
+///   covered by its program, inputs not captured, or another bank;
+/// - `valid_not_committed`: unchanged by version but not committed (commit
+///   mode off, no output kept, or another bank);
+/// - `running`: the speculation thread was still working on the task
+///   (preloading, or its early execution running or about to finish); any
+///   early result is discarded. `running` >= `too_late_after_start`: it also
+///   counts a speculation about to give up without a result (then counted
+///   `ineligible`, `refused`, ...) and one whose thread panicked;
+/// - `no_result`: the speculation thread finished without an early result
+///   (`ineligible`, `refused`, `cache_miss`, `not_processed`);
+/// - `not_started`: no speculation thread had taken the request yet (counted
+///   `too_late` if one takes it before the block ends, else `cancelled`), or
+///   the task was never offered (`queue_full`, or the bank already gone).
+///
+/// Compare with `agave_replay_task_duration_us{queue="blocked"}` per `path`.
+pub static SHADOW_REPLAY_BLOCKED_OUTCOME_TOTAL: LazyLock<prometheus::IntCounterVec> =
+    LazyLock::new(|| {
+        crate::prometheus_metrics::register_int_counter_vec(
+            "agave_shadow_replay_blocked_outcome_total",
+            "Blocked replayed transactions by where their shadow execution stood at the real \
+             execution",
+            &["outcome"],
+        )
+    });
+
+/// `outcome` label values of `SHADOW_REPLAY_BLOCKED_OUTCOME_TOTAL`, in the
+/// index order of `SHADOW_REPLAY_BLOCKED_OUTCOME_CHILDREN`.
+pub const SHADOW_REPLAY_BLOCKED_OUTCOMES: [&str; 7] = [
+    "commit_ready",
+    "stale_values",
+    "stale_other",
+    "valid_not_committed",
+    "running",
+    "no_result",
+    "not_started",
+];
+
+/// `SHADOW_REPLAY_BLOCKED_OUTCOME_TOTAL` children resolved once, indexed as
+/// `SHADOW_REPLAY_BLOCKED_OUTCOMES`, so handler threads count without label
+/// hashing or registry locks.
+pub static SHADOW_REPLAY_BLOCKED_OUTCOME_CHILDREN: LazyLock<
+    [IntCounter; SHADOW_REPLAY_BLOCKED_OUTCOMES.len()],
+> = LazyLock::new(|| {
+    SHADOW_REPLAY_BLOCKED_OUTCOMES
+        .map(|outcome| SHADOW_REPLAY_BLOCKED_OUTCOME_TOTAL.with_label_values(&[outcome]))
+});
+
+/// Shadow replay: how long each request waited in the speculation queue, from
+/// the scheduler offering it to a speculation thread taking it, in
+/// microseconds. Includes the time every speculation thread was busy with
+/// earlier requests or comparisons, and an idle thread's sleep (up to
+/// `AGAVE_SHADOW_REPLAY_MAX_IDLE_SLEEP_US`, default 100us). Requests drained
+/// at block end are not observed.
+pub static SHADOW_REPLAY_QUEUE_WAIT_US: LazyLock<Histogram> = LazyLock::new(|| {
+    register_histogram(
+        "agave_shadow_replay_queue_wait_us",
+        "Time a shadow replay request waited for a speculation thread, in microseconds",
     )
 });
 
@@ -1253,6 +1334,19 @@ mod tests {
         SHADOW_REPLAY_SESSION_END_WAIT_US.observe(0.0);
         SHADOW_REPLAY_READY_LEAD_US.observe(0.0);
         SHADOW_REPLAY_TOTAL.with_label_values(&["stale_same_inputs_match"]);
+        SHADOW_REPLAY_QUEUE_WAIT_US.observe(0.0);
+        for (outcome, child) in SHADOW_REPLAY_BLOCKED_OUTCOMES
+            .iter()
+            .zip(SHADOW_REPLAY_BLOCKED_OUTCOME_CHILDREN.iter())
+        {
+            child.inc_by(0);
+            assert_eq!(
+                SHADOW_REPLAY_BLOCKED_OUTCOME_TOTAL
+                    .with_label_values(&[outcome])
+                    .get(),
+                child.get()
+            );
+        }
         REPLAY_PIPELINE_ENABLED.get();
         REPLAY_DEFERRED_FINISH_US.observe(0.0);
         REPLAY_DEFERRED_FINISH_WAIT_US.observe(0.0);

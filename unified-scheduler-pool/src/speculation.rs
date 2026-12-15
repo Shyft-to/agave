@@ -53,15 +53,23 @@
 //! transaction locks with `Acquire` BEFORE loading anything. So if those
 //! versions are unchanged when the real execution starts, no commit changed any
 //! of those accounts between the early execution's loads and the real one.
+//!
+//! Metrics only: for every task dispatched as blocked, where its early execution
+//! stood when its real execution started is counted once
+//! (`agave_shadow_replay_blocked_outcome_total`, see [`BlockedOutcome`]), and
+//! each request's wait in the speculation queue is observed
+//! (`agave_shadow_replay_queue_wait_us`). Neither changes what is executed or
+//! committed.
 
 use {
     crate::{CheckPoint, sleepless_testing},
     crossbeam_channel::{Receiver, Sender, TryRecvError},
     log::warn,
     solana_metrics::pipeline_metrics::{
-        REPLAY_PREFETCH_ACCOUNTS_TOTAL, SHADOW_REPLAY_COMPARE_DROPPED, SHADOW_REPLAY_DURATION_US,
-        SHADOW_REPLAY_QUEUE_FULL, SHADOW_REPLAY_READY_LEAD_US, SHADOW_REPLAY_SESSION_END_WAIT_US,
-        SHADOW_REPLAY_TOTAL,
+        REPLAY_PREFETCH_ACCOUNTS_TOTAL, SHADOW_REPLAY_BLOCKED_OUTCOME_CHILDREN,
+        SHADOW_REPLAY_BLOCKED_OUTCOMES, SHADOW_REPLAY_COMPARE_DROPPED, SHADOW_REPLAY_DURATION_US,
+        SHADOW_REPLAY_QUEUE_FULL, SHADOW_REPLAY_QUEUE_WAIT_US, SHADOW_REPLAY_READY_LEAD_US,
+        SHADOW_REPLAY_SESSION_END_WAIT_US, SHADOW_REPLAY_TOTAL,
     },
     solana_pubkey::Pubkey,
     solana_runtime::{
@@ -83,7 +91,7 @@ use {
         collections::{HashMap, HashSet},
         fmt, mem,
         sync::{
-            Arc, Mutex, MutexGuard, PoisonError, Weak,
+            Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak,
             atomic::{AtomicBool, AtomicU64, Ordering},
         },
         thread::sleep,
@@ -340,9 +348,13 @@ pub(crate) enum Event {
     PreloadUsedNoEarlyResult,
     PreloadUsedWhilePending,
     PreloadMismatch,
+    /// Counted in addition to `TooLate` when the speculation had already started.
+    TooLateAfterStart,
+    /// Counted in addition to `Ineligible` when the compute-unit cap is the only reason.
+    IneligibleCuLimit,
 }
 
-const EVENT_COUNT: usize = 29;
+const EVENT_COUNT: usize = 31;
 
 impl Event {
     fn label(self) -> &'static str {
@@ -376,7 +388,42 @@ impl Event {
             Self::PreloadUsedNoEarlyResult => "preload_used_no_early_result",
             Self::PreloadUsedWhilePending => "preload_used_while_pending",
             Self::PreloadMismatch => "preload_mismatch",
+            Self::TooLateAfterStart => "too_late_after_start",
+            Self::IneligibleCuLimit => "ineligible_cu_limit",
         }
+    }
+}
+
+/// Where a blocked task's early execution stood when its real execution started
+/// (metrics only; `agave_shadow_replay_blocked_outcome_total{outcome}`, whose doc
+/// defines each). The discriminant indexes `SHADOW_REPLAY_BLOCKED_OUTCOMES`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockedOutcome {
+    CommitReady,
+    StaleValues,
+    StaleOther,
+    ValidNotCommitted,
+    Running,
+    NoResult,
+    NotStarted,
+}
+
+const BLOCKED_OUTCOME_COUNT: usize = 7;
+const _: () = assert!(BLOCKED_OUTCOME_COUNT == SHADOW_REPLAY_BLOCKED_OUTCOMES.len());
+
+/// The outcome of a blocked task whose early result was taken: `committable`
+/// (proven committable, commit mode), `valid` (no account it locks changed
+/// version) and `values_changed` (the by-value check ran and found a changed
+/// input; commit mode only).
+fn result_outcome(committable: bool, valid: bool, values_changed: bool) -> BlockedOutcome {
+    if committable {
+        BlockedOutcome::CommitReady
+    } else if valid {
+        BlockedOutcome::ValidNotCommitted
+    } else if values_changed {
+        BlockedOutcome::StaleValues
+    } else {
+        BlockedOutcome::StaleOther
     }
 }
 
@@ -672,6 +719,9 @@ enum Entry {
     Done(Box<SpeculativeResult>),
     /// No early result (ineligible, refused, ...), but a preload.
     Preloaded(Box<Preload>),
+    /// No early result and no preload (metrics only: tells a task the
+    /// speculation thread gave up on from one it never took).
+    NoResult,
     /// The real execution started; a late early execution is discarded.
     Executed,
 }
@@ -687,6 +737,13 @@ enum Taken {
         preload: Box<Preload>,
         early_running: bool,
     },
+    /// The speculation thread was still working on the task, with no preload
+    /// stored; any early result is discarded. Used like `Nothing`.
+    Running,
+    /// The speculation thread finished without an early result or a preload.
+    /// Used like `Nothing`.
+    NoResult,
+    /// No speculation thread had taken the task (or it was never offered).
     Nothing,
 }
 
@@ -702,6 +759,9 @@ pub(crate) struct Speculation {
     /// `SESSION_PRELOAD_MAX_DATA_BYTES`). Reset every session.
     preloaded_bytes: AtomicU64,
     counts: [AtomicU64; EVENT_COUNT],
+    /// Blocked tasks by [`BlockedOutcome`], as in
+    /// `agave_shadow_replay_blocked_outcome_total`.
+    outcome_counts: [AtomicU64; BLOCKED_OUTCOME_COUNT],
     /// Replay pipeline: prefetched accounts by outcome, as in
     /// `agave_replay_prefetch_accounts_total` (hit, verified, mismatch).
     prefetch_counts: [AtomicU64; 3],
@@ -727,6 +787,7 @@ impl Speculation {
             cancelled: AtomicBool::new(false),
             preloaded_bytes: AtomicU64::new(0),
             counts: std::array::from_fn(|_| AtomicU64::new(0)),
+            outcome_counts: std::array::from_fn(|_| AtomicU64::new(0)),
             prefetch_counts: std::array::from_fn(|_| AtomicU64::new(0)),
             #[cfg(test)]
             panic_on_task: Mutex::default(),
@@ -794,6 +855,25 @@ impl Speculation {
         }
     }
 
+    /// Counts one blocked task's [`BlockedOutcome`].
+    fn record_outcome(&self, outcome: BlockedOutcome) {
+        let index = outcome as usize;
+        if let Some(count) = self.outcome_counts.get(index) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(counter) = SHADOW_REPLAY_BLOCKED_OUTCOME_CHILDREN.get(index) {
+            counter.inc();
+        }
+    }
+
+    /// Blocked tasks counted with `outcome` by this scheduler (tests).
+    #[cfg(test)]
+    pub(crate) fn outcome_count(&self, outcome: BlockedOutcome) -> u64 {
+        self.outcome_counts
+            .get(outcome as usize)
+            .map_or(0, |count| count.load(Ordering::Relaxed))
+    }
+
     /// The current version of `address` (tests).
     #[cfg(test)]
     pub(crate) fn version_of(&self, address: &Pubkey) -> u64 {
@@ -821,7 +901,9 @@ impl Speculation {
                 table.remove(&key);
                 false
             }
-            Some(Entry::Pending(_) | Entry::Done(_) | Entry::Preloaded(_)) => false,
+            Some(Entry::Pending(_) | Entry::Done(_) | Entry::Preloaded(_) | Entry::NoResult) => {
+                false
+            }
         }
     }
 
@@ -841,7 +923,7 @@ impl Speculation {
     }
 
     /// Speculation thread: stores the early result or, with `None`, gives up,
-    /// keeping the preload if any (`Preloaded`). True if the early result was
+    /// keeping the preload if any (`Preloaded`, else `NoResult`). True if the early result was
     /// stored, i.e. the real execution has not started. What it replaces is
     /// dropped after the table lock is released.
     fn finish(&self, key: TaskKey, result: Option<Box<SpeculativeResult>>) -> bool {
@@ -859,6 +941,10 @@ impl Speculation {
                 }
                 (Some(Entry::Pending(Some(preload))), None) => {
                     table.insert(key, Entry::Preloaded(preload));
+                    false
+                }
+                (Some(Entry::Pending(None)), None) => {
+                    table.insert(key, Entry::NoResult);
                     false
                 }
                 (removed, result) => {
@@ -889,12 +975,18 @@ impl Speculation {
                     early_running: false,
                 }
             }
+            Some(Entry::NoResult) => {
+                table.remove(&key);
+                Taken::NoResult
+            }
             // `Executed` stays: the running early execution is discarded when it finishes.
             Some(Entry::Pending(Some(preload))) => Taken::Preload {
                 preload,
                 early_running: true,
             },
-            _ => Taken::Nothing,
+            Some(Entry::Pending(None)) => Taken::Running,
+            // `Executed` stays: a speculation thread that takes the request later skips it.
+            None | Some(Entry::Executed) => Taken::Nothing,
         }
     }
 }
@@ -903,6 +995,8 @@ impl Speculation {
 pub(crate) struct SpeculationRequest {
     task: Task,
     bank: Arc<Bank>,
+    /// When the scheduler offered it (metrics: `agave_shadow_replay_queue_wait_us`).
+    offered_at: Instant,
 }
 
 /// An early result taken by the handler executing its transaction for real.
@@ -1042,7 +1136,11 @@ impl SchedulerSpeculation {
         let key = task_key(&task);
         if self
             .requests
-            .try_send(SpeculationRequest { task, bank })
+            .try_send(SpeculationRequest {
+                task,
+                bank,
+                offered_at: Instant::now(),
+            })
             .is_ok()
         {
             self.outstanding = self.outstanding.saturating_add(1);
@@ -1129,6 +1227,8 @@ impl HandlerSpeculation {
     /// Once per handler thread.
     pub(crate) fn enable_capture(&self) {
         enable_committed_effects_capture();
+        // Registered here, before any task, not on a task's path.
+        LazyLock::force(&SHADOW_REPLAY_BLOCKED_OUTCOME_CHILDREN);
     }
 
     /// Replay pipeline: counts how one real execution used its prefetch.
@@ -1178,13 +1278,29 @@ impl HandlerSpeculation {
                 preload,
                 early_running,
             } => {
+                self.shared.record_outcome(if early_running {
+                    BlockedOutcome::Running
+                } else {
+                    BlockedOutcome::NoResult
+                });
                 self.shared.unblocked().remove(&key);
                 return BeforeExecution {
                     speculated: None,
                     preload: self.preload_prefetch(&preload, early_running, bank),
                 };
             }
-            Taken::Nothing => return BeforeExecution::default(),
+            Taken::Running => {
+                self.shared.record_outcome(BlockedOutcome::Running);
+                return BeforeExecution::default();
+            }
+            Taken::NoResult => {
+                self.shared.record_outcome(BlockedOutcome::NoResult);
+                return BeforeExecution::default();
+            }
+            Taken::Nothing => {
+                self.shared.record_outcome(BlockedOutcome::NotStarted);
+                return BeforeExecution::default();
+            }
         };
         let changed = self
             .shared
@@ -1192,10 +1308,14 @@ impl HandlerSpeculation {
             .changed(&result.lock_set, &result.versions);
         let valid = !changed.iter().any(|changed| *changed);
         let unblocked_at = self.shared.unblocked().remove(&key);
+        // Metrics only: whether the by-value check ran and found a changed input.
+        let mut values_changed = false;
         let commit = self
             .commit
-            .then(|| Self::committable(&mut result, &changed, bank))
+            .then(|| Self::committable(&mut result, &changed, bank, &mut values_changed))
             .flatten();
+        self.shared
+            .record_outcome(result_outcome(commit.is_some(), valid, values_changed));
         let commit_by = commit.as_ref().map(|(_, by)| *by);
         let mut prefetch = None;
         if commit.is_none() {
@@ -1269,10 +1389,15 @@ impl HandlerSpeculation {
     }
 
     /// Commit mode: takes the output out of `result` if it may be committed.
+    /// Sets `values_changed` (metrics only) if the by-value input check ran and
+    /// found an input whose contents changed; it does not affect the decision.
+    /// No prefetch is installed here (`PrefetchGuard` removes it after each
+    /// execution), so that check compares with accounts-db.
     fn committable(
         result: &mut SpeculativeResult,
         changed: &[bool],
         bank: &Bank,
+        values_changed: &mut bool,
     ) -> Option<(LoadAndExecuteTransactionsOutput, CommitBy)> {
         let (_, bank_id) = result.output.as_ref()?;
         if *bank_id != bank.bank_id() {
@@ -1290,10 +1415,12 @@ impl HandlerSpeculation {
             // were captured (non-empty) stays on the original inputs above.
             || {
                 inputs.is_some_and(|inputs| {
-                    loaded_inputs_unchanged(
+                    let unchanged = loaded_inputs_unchanged(
                         bank,
                         &by_value_inputs(&result.lock_set, changed, inputs),
-                    )
+                    );
+                    *values_changed = !unchanged;
+                    unchanged
                 })
             },
         )?;
@@ -1390,6 +1517,8 @@ impl Speculator {
     /// end of a block never waits behind comparisons. Exits once the scheduler
     /// thread and all handler threads are gone.
     pub(crate) fn run(self) {
+        // Registered here, before any request.
+        LazyLock::force(&SHADOW_REPLAY_QUEUE_WAIT_US);
         let (mut requests_open, mut compares_open) = (true, true);
         let mut idle_sleep = MIN_IDLE_SLEEP;
         while requests_open || compares_open {
@@ -1431,7 +1560,15 @@ impl Speculator {
 
     /// Consumes the request, so its bank reference is dropped before the
     /// acknowledgement is sent.
-    fn speculate(&self, SpeculationRequest { task, bank }: SpeculationRequest) {
+    fn speculate(
+        &self,
+        SpeculationRequest {
+            task,
+            bank,
+            offered_at,
+        }: SpeculationRequest,
+    ) {
+        SHADOW_REPLAY_QUEUE_WAIT_US.observe(offered_at.elapsed().as_micros() as f64);
         let task_id = task.task_id();
         sleepless_testing::at(CheckPoint::SpeculationStarted(task_id));
         self.shared.record(Event::Offered);
@@ -1469,6 +1606,7 @@ impl Speculator {
             ) {
                 // The real execution took the entry; `finish` removes its `Executed` marker.
                 self.shared.finish(key, None);
+                self.shared.record(Event::TooLateAfterStart);
                 return Event::TooLate;
             }
             if self.shared.cancelled.load(Ordering::Relaxed) {
@@ -1478,6 +1616,10 @@ impl Speculator {
             preloaded = Some((lock_set, account_keys_len, versions));
         }
         if !is_speculation_candidate(bank, transaction, MAX_SPECULATIVE_COMPUTE_UNIT_LIMIT) {
+            // Metrics only: the compute-unit cap is the only reason.
+            if is_speculation_candidate(bank, transaction, u32::MAX) {
+                self.shared.record(Event::IneligibleCuLimit);
+            }
             self.shared.finish(key, None);
             return Event::Ineligible;
         }
@@ -1534,6 +1676,7 @@ impl Speculator {
         if self.shared.finish(key, Some(result)) {
             Event::Speculated
         } else {
+            self.shared.record(Event::TooLateAfterStart);
             Event::TooLate
         }
     }
@@ -2070,9 +2213,121 @@ mod tests {
         // Real execution while the early one runs: its result is discarded.
         let key = task_key(&dummy_task(1));
         assert!(speculation.begin(key));
-        assert_matches!(speculation.take_for_execution(key), Taken::Nothing);
+        assert_matches!(speculation.take_for_execution(key), Taken::Running);
         assert!(!speculation.finish(key, Some(dummy_result())));
         assert!(speculation.table().is_empty());
+    }
+
+    #[test]
+    fn test_table_no_result() {
+        let speculation = Speculation::new(Arc::new(AccountVersions::new(4)));
+        let key = task_key(&dummy_task(0));
+        // Given up without a preload (e.g. ineligible): kept as `NoResult`, never claimed again.
+        assert!(speculation.begin(key));
+        assert!(!speculation.finish(key, None));
+        assert!(!speculation.begin(key));
+        assert_matches!(speculation.take_for_execution(key), Taken::NoResult);
+        // Taken once only, and nothing is left behind once the late request (if any) is gone.
+        assert_matches!(speculation.take_for_execution(key), Taken::Nothing);
+        assert!(!speculation.begin(key));
+        assert!(speculation.table().is_empty());
+    }
+
+    #[test]
+    fn test_result_outcome() {
+        use BlockedOutcome::*;
+        // Committable wins, whatever else.
+        for (valid, values_changed) in [(true, false), (false, true), (false, false)] {
+            assert_eq!(result_outcome(true, valid, values_changed), CommitReady);
+        }
+        assert_eq!(result_outcome(false, true, false), ValidNotCommitted);
+        assert_eq!(result_outcome(false, false, true), StaleValues);
+        assert_eq!(result_outcome(false, false, false), StaleOther);
+        // Every variant indexes its own label.
+        let labels = [
+            (CommitReady, "commit_ready"),
+            (StaleValues, "stale_values"),
+            (StaleOther, "stale_other"),
+            (ValidNotCommitted, "valid_not_committed"),
+            (Running, "running"),
+            (NoResult, "no_result"),
+            (NotStarted, "not_started"),
+        ];
+        assert_eq!(labels.len(), BLOCKED_OUTCOME_COUNT);
+        for (outcome, label) in labels {
+            assert_eq!(SHADOW_REPLAY_BLOCKED_OUTCOMES[outcome as usize], label);
+        }
+    }
+
+    /// Every blocked task is counted with exactly one outcome; tasks not
+    /// dispatched as blocked are not counted. Per-scheduler counts, so parallel
+    /// tests don't interfere.
+    #[test]
+    fn test_before_execution_outcomes() {
+        use BlockedOutcome::*;
+        let genesis_config =
+            solana_runtime::genesis_utils::create_genesis_config(1_000_000_000).genesis_config;
+        let bank = Arc::new(Bank::new_for_tests(&genesis_config));
+        let (shared, _scheduler, handler, _speculator) = new_speculation(
+            Arc::new(AccountVersions::new(4)),
+            &bank,
+            DEFAULT_MAX_IDLE_SLEEP,
+            None,
+            false,
+            false,
+        );
+        let tasks: Vec<_> = (0..7).map(dummy_task).collect();
+        let keys: Vec<_> = tasks.iter().map(task_key).collect();
+        // 0: never taken by a speculation thread.
+        // 1: taken, still running.
+        assert!(shared.begin(keys[1]));
+        // 2: given up, no preload.
+        assert!(shared.begin(keys[2]));
+        assert!(!shared.finish(keys[2], None));
+        // 3: given up, with a preload.
+        assert!(shared.begin(keys[3]));
+        assert!(shared.set_preload(keys[3], dummy_preload()).is_ok());
+        assert!(!shared.finish(keys[3], None));
+        // 4: preloaded, early execution still running.
+        assert!(shared.begin(keys[4]));
+        assert!(shared.set_preload(keys[4], dummy_preload()).is_ok());
+        // 5: an early result unchanged by version, commit mode off.
+        assert!(shared.begin(keys[5]));
+        assert!(shared.finish(keys[5], Some(dummy_result())));
+        // 6: an early result, but the task was not dispatched as blocked: not counted.
+        assert!(shared.begin(keys[6]));
+        assert!(shared.finish(keys[6], Some(dummy_result())));
+
+        // What the execution gets is the same as before these outcomes were counted: only task
+        // 5's early result; prefetch is off, so no preload.
+        for (index, task) in tasks[..6].iter().enumerate() {
+            let taken = handler.before_execution(task, true, &bank);
+            assert_eq!(taken.speculated.is_some(), index == 5, "task {index}");
+            assert!(taken.preload.is_none(), "task {index}");
+        }
+        let not_blocked = handler.before_execution(&tasks[6], false, &bank);
+        assert!(not_blocked.speculated.is_none());
+        // A task not dispatched as blocked leaves its entry alone.
+        assert_matches!(shared.table().get(&keys[6]), Some(Entry::Done(_)));
+
+        let expected = [
+            (CommitReady, 0),
+            (StaleValues, 0),
+            (StaleOther, 0),
+            (ValidNotCommitted, 1),
+            (Running, 2),
+            (NoResult, 2),
+            (NotStarted, 1),
+        ];
+        assert_eq!(expected.len(), BLOCKED_OUTCOME_COUNT);
+        for (outcome, count) in expected {
+            assert_eq!(shared.outcome_count(outcome), count, "{outcome:?}");
+        }
+        let total: u64 = expected
+            .iter()
+            .map(|(outcome, _)| shared.outcome_count(*outcome))
+            .sum();
+        assert_eq!(total, 6);
     }
 
     #[test]
@@ -2139,7 +2394,7 @@ mod tests {
 
         // Taken during the preload: the preload is given back, never stored over `Executed`.
         assert!(speculation.begin(keys[3]));
-        assert_matches!(speculation.take_for_execution(keys[3]), Taken::Nothing);
+        assert_matches!(speculation.take_for_execution(keys[3]), Taken::Running);
         assert!(speculation.set_preload(keys[3], dummy_preload()).is_err());
         assert!(!speculation.finish(keys[3], None));
 
