@@ -823,13 +823,16 @@ where
         if speculation::shadow_replay_requested_by_env() {
             let threads = speculation::speculation_threads_from_env();
             let max_idle_sleep = speculation::max_idle_sleep_from_env();
+            let max_compute_unit_limit = speculation::max_compute_unit_limit_from_env();
             info!(
                 "shadow replay enabled ({}=1): blocked transactions are also executed early on \
                  {threads} speculation thread(s) per scheduler ({}), idle sleep up to \
-                 {max_idle_sleep:?} ({}), and compared, never committed",
+                 {max_idle_sleep:?} ({}), compute-unit limit up to {max_compute_unit_limit} ({}), \
+                 and compared with the real execution (committed instead only in commit mode)",
                 speculation::SHADOW_REPLAY_ENV,
                 speculation::SHADOW_REPLAY_THREADS_ENV,
                 speculation::SHADOW_REPLAY_MAX_IDLE_SLEEP_ENV,
+                speculation::SHADOW_REPLAY_MAX_CU_LIMIT_ENV,
             );
             let commit = speculation::commit_requested_by_env();
             if commit {
@@ -844,6 +847,7 @@ where
                 threads,
                 max_idle_sleep,
                 commit,
+                max_compute_unit_limit,
             });
         }
         SHADOW_REPLAY_ENABLED.set(if scheduler_pool.shadow_replay.get().is_some() {
@@ -2234,6 +2238,7 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                         config.versions.clone(),
                         context.bank(),
                         config.max_idle_sleep,
+                        config.max_compute_unit_limit,
                         commit,
                         replay_pipeline.is_some(),
                         replay_pipeline.is_some_and(|config| config.preload),
@@ -5671,6 +5676,7 @@ mod tests {
                 threads,
                 max_idle_sleep: speculation::DEFAULT_MAX_IDLE_SLEEP,
                 commit,
+                max_compute_unit_limit: speculation::MAX_SPECULATIVE_COMPUTE_UNIT_LIMIT,
             })
             .unwrap();
         pool
@@ -5861,6 +5867,23 @@ mod tests {
         pipeline: Option<ReplayPipelineConfig>,
         shadow: Option<bool>,
     ) -> Arc<SchedulerPool<PooledScheduler<TH>, TH>> {
+        new_replay_pipeline_pool_with_cap(
+            handler_count,
+            status,
+            pipeline,
+            shadow,
+            speculation::MAX_SPECULATIVE_COMPUTE_UNIT_LIMIT,
+        )
+    }
+
+    /// `new_replay_pipeline_pool` with shadow replay's early-execution compute-unit cap.
+    fn new_replay_pipeline_pool_with_cap<TH: TaskHandler>(
+        handler_count: usize,
+        status: crossbeam_channel::Sender<TransactionStatusMessage>,
+        pipeline: Option<ReplayPipelineConfig>,
+        shadow: Option<bool>,
+        max_compute_unit_limit: u32,
+    ) -> Arc<SchedulerPool<PooledScheduler<TH>, TH>> {
         let (vote_sender, _vote_receiver) = crossbeam_channel::unbounded();
         let pool = SchedulerPool::<PooledScheduler<TH>, _>::new_for_verification(
             Some(handler_count),
@@ -5882,6 +5905,7 @@ mod tests {
                     threads: 1,
                     max_idle_sleep: speculation::DEFAULT_MAX_IDLE_SLEEP,
                     commit,
+                    max_compute_unit_limit,
                 })
                 .unwrap();
         }
@@ -6141,6 +6165,30 @@ mod tests {
         check_points: &[&dyn Debug],
         expect_ok: bool,
     ) -> Arc<Speculation> {
+        pipeline_matches_normal_replay_with_cap(
+            setup,
+            pipeline,
+            commit,
+            check_points,
+            expect_ok,
+            speculation::MAX_SPECULATIVE_COMPUTE_UNIT_LIMIT,
+        )
+    }
+
+    /// `pipeline_matches_normal_replay` with shadow replay's early-execution compute-unit cap.
+    fn pipeline_matches_normal_replay_with_cap(
+        setup: impl Fn() -> (
+            Arc<Bank>,
+            Arc<RwLock<BankForks>>,
+            ReplayTransaction,
+            ReplayTransaction,
+        ),
+        pipeline: ReplayPipelineConfig,
+        commit: bool,
+        check_points: &[&dyn Debug],
+        expect_ok: bool,
+        max_compute_unit_limit: u32,
+    ) -> Arc<Speculation> {
         let (bank, _bank_forks, tx0, tx1) = setup();
         let expected_result = plain_replay(&bank, vec![tx0, tx1], None);
         if expect_ok {
@@ -6153,11 +6201,12 @@ mod tests {
         let (bank, _bank_forks, tx0, tx1) = setup();
         let _progress = sleepless_testing::setup(check_points);
         let (sender, _receiver) = crossbeam_channel::unbounded();
-        let pool = new_replay_pipeline_pool::<StallUntilSpeculatedHandler>(
+        let pool = new_replay_pipeline_pool_with_cap::<StallUntilSpeculatedHandler>(
             1,
             sender,
             Some(pipeline),
             Some(commit),
+            max_compute_unit_limit,
         );
         let scheduler = pool.do_take_scheduler(SchedulingContext::new(bank.clone()));
         let speculation = scheduler.inner.thread_manager.speculation.clone().unwrap();
@@ -6246,6 +6295,52 @@ mod tests {
         assert_eq!(speculation.prefetch_counts(), expected);
         if !verify {
             assert!(preloaded_samples() > preloaded_before);
+        }
+    }
+
+    // The same 1.4M-CU tx1 with the early-execution cap raised to the protocol maximum
+    // (`AGAVE_SHADOW_REPLAY_MAX_CU_LIMIT`): executed early, not ineligible. Same bank hash as a
+    // normal replay, with commit mode off and on.
+    #[test_case(false; "compare")]
+    #[test_case(true; "commit")]
+    fn test_replay_pipeline_raised_compute_unit_cap(commit: bool) {
+        agave_logger::setup();
+
+        // The early execution reports its parts (other tests may observe concurrently, so only an
+        // increase is checked).
+        let part_samples = |part: &str| {
+            solana_metrics::pipeline_metrics::SHADOW_REPLAY_PART_DURATION_US
+                .with_label_values(&[part])
+                .get_sample_count()
+        };
+        let parts_before = ["total", "finish", "prepare", "preload"].map(part_samples);
+
+        let keys = SharedLockPairKeys::new();
+        let speculation = pipeline_matches_normal_replay_with_cap(
+            || shared_lock_pair_with(&keys, 100_000_000, false, Some(1_400_000)),
+            replay_pipeline_with_preload(false),
+            commit,
+            &[
+                &CheckPoint::BufferedOrDroppedTask(1),
+                &CheckPoint::Speculated(1),
+                &TestCheckPoint::AfterSpeculated,
+            ],
+            true,
+            speculation::MAX_SPECULATIVE_COMPUTE_UNIT_LIMIT_CEILING,
+        );
+        assert_eq!(speculation.count(speculation::Event::IneligibleCuLimit), 0);
+        // Executed early (not `Ineligible`, no preload used instead of a result). In commit mode
+        // the heavy early result is committed, as `test_replay_pipeline_preload_commit_mode`
+        // commits the same pair's light one.
+        let mut expected = vec![(speculation::Event::Speculated, 1)];
+        if commit {
+            expected.push((speculation::Event::CommittedByVersion, 1));
+        }
+        expected.push((speculation::Event::Preloaded, 1));
+        assert_eq!(preload_counts(&speculation), expected);
+        let parts_after = ["total", "finish", "prepare", "preload"].map(part_samples);
+        for (before, after) in parts_before.iter().zip(parts_after) {
+            assert!(after > *before, "{parts_before:?} -> {parts_after:?}");
         }
     }
 

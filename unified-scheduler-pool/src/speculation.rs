@@ -58,8 +58,9 @@
 //! stood when its real execution started is counted once
 //! (`agave_shadow_replay_blocked_outcome_total`, see [`BlockedOutcome`]), and
 //! each request's wait in the speculation queue is observed
-//! (`agave_shadow_replay_queue_wait_us`). Neither changes what is executed or
-//! committed.
+//! (`agave_shadow_replay_queue_wait_us`), and where each early execution's time
+//! goes (`agave_shadow_replay_part_duration_us`, see [`PartsSample`]). None of
+//! them changes what is executed or committed.
 
 use {
     crate::{CheckPoint, sleepless_testing},
@@ -68,7 +69,8 @@ use {
     solana_metrics::pipeline_metrics::{
         REPLAY_PREFETCH_ACCOUNTS_TOTAL, SHADOW_REPLAY_BLOCKED_OUTCOME_CHILDREN,
         SHADOW_REPLAY_BLOCKED_OUTCOMES, SHADOW_REPLAY_COMPARE_DROPPED, SHADOW_REPLAY_DURATION_US,
-        SHADOW_REPLAY_QUEUE_FULL, SHADOW_REPLAY_QUEUE_WAIT_US, SHADOW_REPLAY_READY_LEAD_US,
+        SHADOW_REPLAY_PART_DURATION_CHILDREN, SHADOW_REPLAY_PARTS, SHADOW_REPLAY_QUEUE_FULL,
+        SHADOW_REPLAY_QUEUE_WAIT_US, SHADOW_REPLAY_READY_LEAD_US,
         SHADOW_REPLAY_SESSION_END_WAIT_US, SHADOW_REPLAY_TOTAL,
     },
     solana_pubkey::Pubkey,
@@ -84,7 +86,7 @@ use {
     },
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
     solana_svm::transaction_processor::ExecutionRecordingConfig,
-    solana_svm_timings::ExecuteTimings,
+    solana_svm_timings::{ExecuteTimingType, ExecuteTimings},
     solana_transaction_error::TransactionError,
     solana_unified_scheduler_logic::{OrderedTaskId, Task},
     std::{
@@ -178,6 +180,38 @@ pub(crate) fn commit_requested_by_env() -> bool {
     commit_requested(std::env::var(SHADOW_REPLAY_COMMIT_ENV).ok().as_deref())
 }
 
+/// The highest compute-unit limit of a transaction executed early; see
+/// [`max_compute_unit_limit`].
+pub(crate) const SHADOW_REPLAY_MAX_CU_LIMIT_ENV: &str = "AGAVE_SHADOW_REPLAY_MAX_CU_LIMIT";
+/// The protocol's per-transaction compute-unit maximum (a transaction's limit
+/// is already capped at it): a cap at this value means no cap.
+pub(crate) const MAX_SPECULATIVE_COMPUTE_UNIT_LIMIT_CEILING: u32 = 1_400_000;
+
+/// The early-execution compute-unit cap for an `AGAVE_SHADOW_REPLAY_MAX_CU_LIMIT`
+/// value: a whole number clamped to `1..=MAX_SPECULATIVE_COMPUTE_UNIT_LIMIT_CEILING`
+/// (so any larger number means no cap), or [`MAX_SPECULATIVE_COMPUTE_UNIT_LIMIT`]
+/// if unset or not a number (negative, or beyond `u64`). It only changes which
+/// blocked transactions are executed early; whether an early result may be
+/// committed is still decided by [`commit_decision`].
+pub(crate) fn max_compute_unit_limit(value: Option<&str>) -> u32 {
+    value
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map_or(MAX_SPECULATIVE_COMPUTE_UNIT_LIMIT, |limit| {
+            let limit = limit.clamp(1, u64::from(MAX_SPECULATIVE_COMPUTE_UNIT_LIMIT_CEILING));
+            u32::try_from(limit).unwrap_or(MAX_SPECULATIVE_COMPUTE_UNIT_LIMIT_CEILING)
+        })
+}
+
+/// [`max_compute_unit_limit`] for the environment.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn max_compute_unit_limit_from_env() -> u32 {
+    max_compute_unit_limit(
+        std::env::var(SHADOW_REPLAY_MAX_CU_LIMIT_ENV)
+            .ok()
+            .as_deref(),
+    )
+}
+
 /// What replay records when executing (logs, CPI, return data, balances), which
 /// early executions must record too in commit mode so a committed result is
 /// identical to a real execution.
@@ -200,13 +234,18 @@ pub(crate) struct ShadowReplayConfig {
     pub(crate) max_idle_sleep: Duration,
     /// Commit mode (`AGAVE_SHADOW_REPLAY_COMMIT=1`).
     pub(crate) commit: bool,
+    /// Transactions with a higher compute-unit limit are not executed early
+    /// (`AGAVE_SHADOW_REPLAY_MAX_CU_LIMIT`, see [`max_compute_unit_limit`]).
+    pub(crate) max_compute_unit_limit: u32,
 }
 
-/// Transactions with a higher compute-unit limit are not executed early; this
-/// bounds how long one early execution holds the bank's execution gate and
-/// delays the end of the block. With several speculation threads, the end of a
-/// block (and a bank's quiesce) can wait for up to one such execution per
-/// thread.
+/// The default early-execution compute-unit cap (see
+/// [`max_compute_unit_limit`]): transactions with a higher limit are not
+/// executed early. The cap bounds how long one early execution holds the
+/// bank's execution gate, which cannot be interrupted, and so delays the end
+/// of the block. With several speculation threads, the end of a block (and a
+/// bank's quiesce) can wait for up to one such execution per thread
+/// (`agave_shadow_replay_session_end_wait_us`).
 pub(crate) const MAX_SPECULATIVE_COMPUTE_UNIT_LIMIT: u32 = 400_000;
 /// Requests waiting for the speculation threads; when full, new ones are
 /// counted as `queue_full` and skipped.
@@ -410,6 +449,98 @@ pub(crate) enum BlockedOutcome {
 
 const BLOCKED_OUTCOME_COUNT: usize = 7;
 const _: () = assert!(BLOCKED_OUTCOME_COUNT == SHADOW_REPLAY_BLOCKED_OUTCOMES.len());
+
+/// What [`Speculator::preload`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreloadStep {
+    /// A preload was stored in the task's entry.
+    Stored,
+    /// Nothing stored: not a candidate, the session's budget spent, or the loads
+    /// stopped (refused or cancelled). The early execution goes on.
+    NotStored,
+    /// The real execution took the entry meanwhile.
+    Taken,
+}
+
+/// Indexes of `SHADOW_REPLAY_PARTS` set outside [`early_execution_parts`].
+const PART_FINISH: usize = 12;
+const PART_PREPARE: usize = 13;
+const PART_PRELOAD: usize = 14;
+/// How many leading parts [`early_execution_parts`] returns.
+const EXECUTION_PARTS: usize = 12;
+const _: () = assert!(PART_PRELOAD + 1 == SHADOW_REPLAY_PARTS.len());
+
+/// The execution parts of `agave_shadow_replay_part_duration_us` (the first
+/// [`EXECUTION_PARTS`] of `SHADOW_REPLAY_PARTS`, in that order) for an early
+/// execution that took `total` and recorded `timings`. `untimed` subtracts the
+/// same timed parts as replay's (`balances` included) and saturates at 0: each
+/// timer truncates to whole microseconds, and they may add up to more than the
+/// wall time.
+fn early_execution_parts(total: Duration, timings: &ExecuteTimings) -> [u64; EXECUTION_PARTS] {
+    let metric = |timing_type| timings.metrics[timing_type].0;
+    let total_us = u64::try_from(total.as_micros()).unwrap_or(u64::MAX);
+    let check = metric(ExecuteTimingType::CheckUs);
+    let validate_fees = metric(ExecuteTimingType::ValidateFeesUs);
+    let load = metric(ExecuteTimingType::LoadUs);
+    let execute = metric(ExecuteTimingType::ExecuteUs);
+    let balances = metric(ExecuteTimingType::CollectBalancesUs);
+    let timed = [check, validate_fees, load, execute, balances]
+        .into_iter()
+        .fold(0u64, u64::saturating_add);
+    [
+        total_us,
+        check,
+        validate_fees,
+        load,
+        execute,
+        metric(ExecuteTimingType::FilterExecutableUs)
+            .saturating_add(metric(ExecuteTimingType::ProgramCacheUs)),
+        timings.execute_accessories.process_message_us.0,
+        timings.details.execute_us.0,
+        timings.details.serialize_us.0,
+        timings.details.create_vm_us.0,
+        balances,
+        total_us.saturating_sub(timed),
+    ]
+}
+
+/// One speculation request's `agave_shadow_replay_part_duration_us` values
+/// (indexed as `SHADOW_REPLAY_PARTS`; `None` = not observed), observed when
+/// dropped: at the end of `do_speculate`, after the result was stored, so the
+/// observes never delay a result. They do run before the request is
+/// acknowledged, adding a few hundred nanoseconds per request still running to
+/// a block end's wait (`agave_shadow_replay_session_end_wait_us`).
+#[derive(Default)]
+struct PartsSample {
+    values_us: [Option<u64>; SHADOW_REPLAY_PARTS.len()],
+}
+
+impl PartsSample {
+    fn set(&mut self, part: usize, elapsed: Duration) {
+        if let Some(value) = self.values_us.get_mut(part) {
+            *value = Some(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
+        }
+    }
+
+    fn set_execution(&mut self, parts: [u64; EXECUTION_PARTS]) {
+        for (value, part) in self.values_us.iter_mut().zip(parts) {
+            *value = Some(part);
+        }
+    }
+}
+
+impl Drop for PartsSample {
+    fn drop(&mut self) {
+        for (child, value) in SHADOW_REPLAY_PART_DURATION_CHILDREN
+            .iter()
+            .zip(self.values_us)
+        {
+            if let Some(value) = value {
+                child.observe(value as f64);
+            }
+        }
+    }
+}
 
 /// The outcome of a blocked task whose early result was taken: `committable`
 /// (proven committable, commit mode), `valid` (no account it locks changed
@@ -1057,6 +1188,8 @@ pub(crate) fn new_speculation(
     versions: Arc<AccountVersions>,
     bank: &Arc<Bank>,
     max_idle_sleep: Duration,
+    // Transactions with a higher compute-unit limit are not executed early.
+    max_compute_unit_limit: u32,
     // Commit mode: what replay records.
     commit: Option<Recording>,
     // Replay pipeline: whether real executions take prefetched accounts.
@@ -1096,6 +1229,7 @@ pub(crate) fn new_speculation(
             compares: compare_receiver,
             acks: ack_sender,
             max_idle_sleep: max_idle_sleep.max(MIN_IDLE_SLEEP),
+            max_compute_unit_limit,
             commit,
             preload: preload && prefetch,
         },
@@ -1505,6 +1639,8 @@ pub(crate) struct Speculator {
     acks: Sender<()>,
     /// Upper bound of the idle sleep, at least `MIN_IDLE_SLEEP`.
     max_idle_sleep: Duration,
+    /// Transactions with a higher compute-unit limit are not executed early.
+    max_compute_unit_limit: u32,
     /// Commit mode: record as replay does, and keep the whole output.
     commit: Option<Recording>,
     /// Preload each claimed task's accounts before its early execution (see
@@ -1519,6 +1655,7 @@ impl Speculator {
     pub(crate) fn run(self) {
         // Registered here, before any request.
         LazyLock::force(&SHADOW_REPLAY_QUEUE_WAIT_US);
+        LazyLock::force(&SHADOW_REPLAY_PART_DURATION_CHILDREN);
         let (mut requests_open, mut compares_open) = (true, true);
         let mut idle_sleep = MIN_IDLE_SLEEP;
         while requests_open || compares_open {
@@ -1588,15 +1725,22 @@ impl Speculator {
         if !self.shared.begin(key) {
             return Event::TooLate;
         }
+        // Metrics only: observed when dropped, at the end, after any `finish`.
+        let mut parts = PartsSample::default();
+        // `prepare`: the lock set and version read, then the batch (both with preload on and off).
+        let mut prepare = Duration::ZERO;
         let transaction = task.transaction();
         // Preload: versions read BEFORE the preload's loads, and reused by the early execution
         // below (still before its own loads). Sound, but older than reading them right before
         // the early execution, so with preload on more early results are judged stale.
         let mut preloaded = None;
         if self.preload {
+            let read_start = Instant::now();
             let (lock_set, account_keys_len) = lock_set(transaction);
             let versions = self.shared.versions.read(&lock_set);
-            if !self.preload(
+            prepare = read_start.elapsed();
+            let preload_start = Instant::now();
+            match self.preload(
                 task,
                 transaction,
                 bank,
@@ -1604,10 +1748,15 @@ impl Speculator {
                 account_keys_len,
                 &versions,
             ) {
-                // The real execution took the entry; `finish` removes its `Executed` marker.
-                self.shared.finish(key, None);
-                self.shared.record(Event::TooLateAfterStart);
-                return Event::TooLate;
+                PreloadStep::Taken => {
+                    // The real execution took the entry; `finish` removes its `Executed` marker.
+                    self.shared.finish(key, None);
+                    self.shared.record(Event::TooLateAfterStart);
+                    return Event::TooLate;
+                }
+                // Only a preload that was stored is timed (the others load nothing or stop early).
+                PreloadStep::Stored => parts.set(PART_PRELOAD, preload_start.elapsed()),
+                PreloadStep::NotStored => {}
             }
             if self.shared.cancelled.load(Ordering::Relaxed) {
                 self.shared.finish(key, None);
@@ -1615,7 +1764,7 @@ impl Speculator {
             }
             preloaded = Some((lock_set, account_keys_len, versions));
         }
-        if !is_speculation_candidate(bank, transaction, MAX_SPECULATIVE_COMPUTE_UNIT_LIMIT) {
+        if !is_speculation_candidate(bank, transaction, self.max_compute_unit_limit) {
             // Metrics only: the compute-unit cap is the only reason.
             if is_speculation_candidate(bank, transaction, u32::MAX) {
                 self.shared.record(Event::IneligibleCuLimit);
@@ -1625,26 +1774,34 @@ impl Speculator {
         }
 
         // Read the versions BEFORE anything is loaded (see the module doc).
+        let read_start = Instant::now();
         let (lock_set, account_keys_len, versions) = preloaded.unwrap_or_else(|| {
             let (lock_set, account_keys_len) = lock_set(transaction);
             let versions = self.shared.versions.read(&lock_set);
             (lock_set, account_keys_len, versions)
         });
+        prepare = prepare.saturating_add(read_start.elapsed());
 
         sleepless_testing::at(CheckPoint::BeforeEarlyExecution(task.task_id()));
+        let batch_start = Instant::now();
         let batch = bank.prepare_unlocked_batch_from_single_tx(transaction);
         let recording = self.commit.unwrap_or_default();
+        parts.set(PART_PREPARE, prepare.saturating_add(batch_start.elapsed()));
+        // Kept for `agave_shadow_replay_part_duration_us`; never merged into replay's timings.
+        let mut timings = ExecuteTimings::default();
         let start = Instant::now();
         start_loaded_inputs_capture();
         let output = bank.speculatively_load_and_execute_transactions(
             &batch,
             ExecutionRecordingConfig::new_single_setting(recording.record),
             recording.log_messages_bytes_limit,
-            &mut ExecuteTimings::default(),
+            &mut timings,
         );
         // Taken right away, so the capture stops whatever the outcome.
         let inputs = take_loaded_inputs();
-        SHADOW_REPLAY_DURATION_US.observe(start.elapsed().as_micros() as f64);
+        let total = start.elapsed();
+        SHADOW_REPLAY_DURATION_US.observe(total.as_micros() as f64);
+        let finish_start = Instant::now();
         drop(batch);
 
         let Some(output) = output else {
@@ -1673,7 +1830,11 @@ impl Speculator {
             finished_at: Instant::now(),
             output: self.commit.map(|_| (output, bank.bank_id())),
         });
-        if self.shared.finish(key, Some(result)) {
+        let stored = self.shared.finish(key, Some(result));
+        // Only early executions that produced a result: `cache_miss`/`not_processed` stop early.
+        parts.set_execution(early_execution_parts(total, &timings));
+        parts.set(PART_FINISH, finish_start.elapsed());
+        if stored {
             Event::Speculated
         } else {
             self.shared.record(Event::TooLateAfterStart);
@@ -1683,8 +1844,8 @@ impl Speculator {
 
     /// Preloads `task`'s account keys, if it is a candidate (no vote, no loader key, a known
     /// compute budget) and this session's preload budget is not spent, and stores them in its
-    /// entry (claimed with `begin`). `lock_set`/`versions` must have been read before. False if
-    /// the real execution took the entry meanwhile.
+    /// entry (claimed with `begin`). `lock_set`/`versions` must have been read before.
+    /// [`PreloadStep::Taken`] if the real execution took the entry meanwhile.
     fn preload(
         &self,
         task: &Task,
@@ -1693,20 +1854,20 @@ impl Speculator {
         lock_set: &[Pubkey],
         account_keys_len: usize,
         versions: &[u64],
-    ) -> bool {
+    ) -> PreloadStep {
         if !is_speculation_candidate(bank, transaction, u32::MAX) {
-            return true;
+            return PreloadStep::NotStored;
         }
         if self.shared.preloaded_bytes.load(Ordering::Relaxed) >= SESSION_PRELOAD_MAX_DATA_BYTES {
             self.shared.record(Event::PreloadSkipped);
-            return true;
+            return PreloadStep::NotStored;
         }
         let Some((accounts, data_bytes)) =
             preload_account_keys(bank, transaction, PRELOAD_MAX_DATA_BYTES, || {
                 self.shared.cancelled.load(Ordering::Relaxed)
             })
         else {
-            return true;
+            return PreloadStep::NotStored;
         };
         self.shared.preloaded_bytes.fetch_add(
             u64::try_from(data_bytes).unwrap_or(u64::MAX),
@@ -1723,10 +1884,10 @@ impl Speculator {
             Ok(()) => {
                 self.shared.record(Event::Preloaded);
                 sleepless_testing::at(CheckPoint::Preloaded(task.task_id()));
-                true
+                PreloadStep::Stored
             }
             // Dropped here, outside the table lock.
-            Err(_preload) => false,
+            Err(_preload) => PreloadStep::Taken,
         }
     }
 
@@ -2183,6 +2344,88 @@ mod tests {
     }
 
     #[test]
+    fn test_max_compute_unit_limit() {
+        let default = MAX_SPECULATIVE_COMPUTE_UNIT_LIMIT;
+        let ceiling = MAX_SPECULATIVE_COMPUTE_UNIT_LIMIT_CEILING;
+        // Unset or not a whole number: the default.
+        for value in [None, Some(""), Some("lots"), Some("-5"), Some("1.5e6")] {
+            assert_eq!(max_compute_unit_limit(value), default, "{value:?}");
+        }
+        assert_eq!(max_compute_unit_limit(Some(" 1000000 ")), 1_000_000);
+        assert_eq!(max_compute_unit_limit(Some("1400000")), ceiling);
+        assert_eq!(max_compute_unit_limit(Some("0")), 1);
+        // Above the protocol maximum, also beyond u32: no cap, not the default.
+        assert_eq!(max_compute_unit_limit(Some("1400001")), ceiling);
+        assert_eq!(max_compute_unit_limit(Some("5000000000")), ceiling);
+        // Beyond u64: not a number, the default.
+        assert_eq!(
+            max_compute_unit_limit(Some("99999999999999999999")),
+            default
+        );
+    }
+
+    #[test]
+    fn test_early_execution_parts() {
+        let mut timings = ExecuteTimings::default();
+        timings.metrics[ExecuteTimingType::CheckUs] += 3;
+        timings.metrics[ExecuteTimingType::ValidateFeesUs] += 5;
+        timings.metrics[ExecuteTimingType::LoadUs] += 20;
+        timings.metrics[ExecuteTimingType::ExecuteUs] += 150;
+        timings.metrics[ExecuteTimingType::FilterExecutableUs] += 1;
+        timings.metrics[ExecuteTimingType::ProgramCacheUs] += 4;
+        timings.execute_accessories.process_message_us += 130;
+        timings.details.execute_us += 90;
+        timings.details.serialize_us += 12;
+        timings.details.create_vm_us += 7;
+        timings.metrics[ExecuteTimingType::CollectBalancesUs] += 2;
+        // Not a part of an early execution: never reported.
+        timings.metrics[ExecuteTimingType::StoreUs] += 99;
+        let parts = early_execution_parts(Duration::from_micros(208), &timings);
+        let untimed = 208 - (3 + 5 + 20 + 150 + 2);
+        assert_eq!(parts, [208, 3, 5, 20, 150, 5, 130, 90, 12, 7, 2, untimed]);
+        // The labels the values are observed under.
+        assert_eq!(
+            SHADOW_REPLAY_PARTS[..EXECUTION_PARTS],
+            [
+                "total",
+                "check",
+                "validate_fees",
+                "load",
+                "execute",
+                "program_cache",
+                "process_message",
+                "vm_execute_inner",
+                "vm_serialize",
+                "vm_create",
+                "balances",
+                "untimed"
+            ]
+        );
+        assert_eq!(
+            [
+                SHADOW_REPLAY_PARTS[PART_FINISH],
+                SHADOW_REPLAY_PARTS[PART_PREPARE],
+                SHADOW_REPLAY_PARTS[PART_PRELOAD]
+            ],
+            ["finish", "prepare", "preload"]
+        );
+        // Timers that add up to more than the wall time (each truncates to whole us): `untimed`
+        // saturates at 0, it never underflows.
+        let parts = early_execution_parts(Duration::from_micros(100), &timings);
+        assert_eq!(parts[0], 100);
+        assert_eq!(parts[EXECUTION_PARTS - 1], 0);
+
+        // A sample observes what was set when dropped (other tests may observe concurrently, so
+        // only an increase is checked).
+        let count = |part: usize| SHADOW_REPLAY_PART_DURATION_CHILDREN[part].get_sample_count();
+        let preload_before = count(PART_PRELOAD);
+        let mut sample = PartsSample::default();
+        sample.set(PART_PRELOAD, Duration::from_micros(40));
+        drop(sample);
+        assert!(count(PART_PRELOAD) > preload_before);
+    }
+
+    #[test]
     fn test_max_idle_sleep() {
         assert_eq!(max_idle_sleep(None), DEFAULT_MAX_IDLE_SLEEP);
         assert_eq!(max_idle_sleep(Some("soon")), DEFAULT_MAX_IDLE_SLEEP);
@@ -2272,6 +2515,7 @@ mod tests {
             Arc::new(AccountVersions::new(4)),
             &bank,
             DEFAULT_MAX_IDLE_SLEEP,
+            MAX_SPECULATIVE_COMPUTE_UNIT_LIMIT,
             None,
             false,
             false,
