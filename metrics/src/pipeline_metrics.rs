@@ -504,8 +504,10 @@ pub static SHADOW_REPLAY_ENABLED: LazyLock<prometheus::Gauge> = LazyLock::new(||
 /// - `ineligible`: vote transaction, a loader among its accounts, or a
 ///   compute-unit limit above the cap (see `is_speculation_candidate`);
 /// - `ineligible_cu_limit`: counted in addition to `ineligible` when the
-///   compute-unit limit cap (`MAX_SPECULATIVE_COMPUTE_UNIT_LIMIT`, 400k) is
-///   the only reason;
+///   compute-unit limit cap (`AGAVE_SHADOW_REPLAY_MAX_CU_LIMIT`, default 400k,
+///   up to 1.4M = no cap) is the only reason. A transaction without a
+///   compute-budget instruction gets 200k per instruction, so this also counts
+///   multi-instruction transactions, not only explicitly heavy ones;
 /// - `refused`: the bank no longer admitted execution (being retired);
 /// - `cache_miss`: a program it needs was not in the program cache (early
 ///   executions never load programs);
@@ -693,6 +695,82 @@ pub static SHADOW_REPLAY_QUEUE_WAIT_US: LazyLock<Histogram> = LazyLock::new(|| {
         "Time a shadow replay request waited for a speculation thread, in microseconds",
     )
 });
+
+/// Shadow replay: where an early execution's time goes, per speculation request,
+/// in microseconds, labeled by `part`. Observed at the end of the request, after
+/// its result is stored (never delaying it; before the request's
+/// acknowledgement, so a block end waiting for it waits a few hundred ns more).
+/// A transaction committed from its early result reports no execution parts
+/// (check, validate_fees, load, execute) to `agave_replay_task_duration_us`
+/// (as before); its commit parts are reported there under
+/// `path="committed_early"`. Parts, with their own populations:
+/// - execution parts (`total` through `untimed`): only for early executions
+///   that produced a result (`speculated`, or `too_late` after finishing);
+///   `cache_miss`/`not_processed` runs stop early and would bias them, and
+///   `refused` ones never ran. So `part="total"` covers a subset of
+///   `agave_shadow_replay_duration_us`: take their shares from `total`;
+///   - `total`: wall time of `Bank::speculatively_load_and_execute_transactions`
+///     plus the loaded-inputs capture (the `agave_shadow_replay_duration_us`
+///     span);
+///   - `check`, `validate_fees`, `load`, `execute`, `program_cache`,
+///     `process_message`, `vm_execute_inner`, `vm_serialize`, `vm_create`,
+///     `balances`: the same `ExecuteTimings` values as the parts of
+///     `agave_replay_task_duration_us` (`program_cache` and `process_message`
+///     are inside `execute`, the `vm_*` parts inside `process_message`;
+///     `balances` is non-zero only when recording, i.e. commit mode with a
+///     status sender);
+///   - `untimed`: `total` minus `check`, `validate_fees`, `load`, `execute` and
+///     `balances` (saturating at 0), as replay's `untimed`. It includes, e.g.,
+///     the bank's execution gate, the last blockhash, building the SVM
+///     environment and cloning the builtin program cache, creating the account
+///     loader, the sysvar cache and epoch stake reads, merging the timings, and
+///     starting and taking the input capture. Each timer truncates to whole
+///     microseconds, so compare means, not percentiles;
+/// - `finish`: observed with the execution parts. From the end of `total` until
+///   the table store returns: dropping the batch, computing the effects,
+///   building the result and storing it (on `too_late`, dropping the unstored
+///   result instead, which can hold the whole output in commit mode);
+/// - `prepare`: per early execution that reached the execution step (also
+///   refused, cache_miss, not_processed): the lock set and account-version read
+///   plus building the batch, the same steps with preload on and off;
+/// - `preload`: per preload stored (`agave_shadow_replay_total{event="preloaded"}`,
+///   `AGAVE_REPLAY_PRELOAD`): the preload's wall time (checks, account loads,
+///   the store), before the early execution. Preloads skipped or not stored are
+///   not observed.
+pub static SHADOW_REPLAY_PART_DURATION_US: LazyLock<HistogramVec> = LazyLock::new(|| {
+    register_histogram_vec(
+        "agave_shadow_replay_part_duration_us",
+        "Shadow replay early execution time by part, in microseconds",
+        &["part"],
+    )
+});
+
+/// `part` label values of `SHADOW_REPLAY_PART_DURATION_US`, in the index order of
+/// `SHADOW_REPLAY_PART_DURATION_CHILDREN`.
+pub const SHADOW_REPLAY_PARTS: [&str; 15] = [
+    "total",
+    "check",
+    "validate_fees",
+    "load",
+    "execute",
+    "program_cache",
+    "process_message",
+    "vm_execute_inner",
+    "vm_serialize",
+    "vm_create",
+    "balances",
+    "untimed",
+    "finish",
+    "prepare",
+    "preload",
+];
+
+/// `SHADOW_REPLAY_PART_DURATION_US` children resolved once, indexed as
+/// `SHADOW_REPLAY_PARTS`.
+pub static SHADOW_REPLAY_PART_DURATION_CHILDREN: LazyLock<[Histogram; SHADOW_REPLAY_PARTS.len()]> =
+    LazyLock::new(|| {
+        SHADOW_REPLAY_PARTS.map(|part| SHADOW_REPLAY_PART_DURATION_US.with_label_values(&[part]))
+    });
 
 /// 1 when the replay pipeline changes (`AGAVE_REPLAY_PIPELINE=1`) were enabled
 /// for the unified scheduler pool at startup, else 0:
@@ -1335,6 +1413,21 @@ mod tests {
         SHADOW_REPLAY_READY_LEAD_US.observe(0.0);
         SHADOW_REPLAY_TOTAL.with_label_values(&["stale_same_inputs_match"]);
         SHADOW_REPLAY_QUEUE_WAIT_US.observe(0.0);
+        // Distinct labels: two parts sharing one would share one series.
+        let distinct: std::collections::HashSet<_> = SHADOW_REPLAY_PARTS.iter().collect();
+        assert_eq!(distinct.len(), SHADOW_REPLAY_PARTS.len());
+        for (part, child) in SHADOW_REPLAY_PARTS
+            .iter()
+            .zip(SHADOW_REPLAY_PART_DURATION_CHILDREN.iter())
+        {
+            child.observe(0.0);
+            assert_eq!(
+                SHADOW_REPLAY_PART_DURATION_US
+                    .with_label_values(&[part])
+                    .get_sample_count(),
+                child.get_sample_count()
+            );
+        }
         for (outcome, child) in SHADOW_REPLAY_BLOCKED_OUTCOMES
             .iter()
             .zip(SHADOW_REPLAY_BLOCKED_OUTCOME_CHILDREN.iter())
