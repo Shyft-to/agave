@@ -125,10 +125,18 @@ pub fn take_loaded_inputs() -> Option<LoadedInputs> {
     })
 }
 
+/// Whether `start_loaded_inputs_capture` was called on this thread and the
+/// capture not taken yet.
+pub(crate) fn loaded_inputs_capture_active() -> bool {
+    LOADED_INPUTS.with_borrow(Option::is_some)
+}
+
 /// Called by `Bank`'s account-load callbacks (`get_account_shared_data` and
 /// `get_account_shared_data_if`), i.e. whenever the SVM loads an account from
-/// the bank, before the transaction changes it; `None` for an account that
-/// does not exist (or was filtered out). A no-op unless capture was started on
+/// the bank, before the transaction changes it, with the one state that load
+/// saw (a prefetched one included); `None` for an account that does not exist.
+/// For a filtered load (the fee payer) it is the state the filter was applied
+/// to, even if the filter rejected it. A no-op unless capture was started on
 /// this thread.
 pub(crate) fn record_loaded_input(
     address: &Pubkey,
@@ -876,7 +884,13 @@ thread_local! {
 /// in the bank for as long as the guard lives (the unified scheduler does it
 /// with shadow replay's account versions while the transaction holds its
 /// locks), and must not install it around anything but that transaction's
-/// execution.
+/// execution. One exception: shadow replay's lock-free early executions
+/// install it with accounts whose versions were unchanged when it was
+/// installed, which is sound only because their results carry the versions
+/// read before those accounts were loaded and are committed only if those
+/// prove (or a re-read of the bank shows) the values unchanged; the latter
+/// relies on the captured inputs being exactly the states the execution used,
+/// prefetched ones included (see `record_loaded_input`).
 pub fn install_prefetched_accounts(
     bank_id: BankId,
     accounts: PrefetchedAccounts,
@@ -3092,6 +3106,105 @@ mod tests {
                 install_prefetched_accounts(bank.bank_id(), vec![(stored, planted)], false);
         }
         assert_eq!(load(&stored), in_db);
+    }
+
+    /// A filtered load (the fee payer's) records exactly the state its filter was applied to,
+    /// from one read: never a second, fresh read. Otherwise an early execution that saw its fee
+    /// payer missing (e.g. taken from a preload made before a funding commit) could capture the
+    /// funded state, and commit by value would then accept a result the bank would not produce.
+    #[test]
+    fn test_filtered_load_records_what_the_filter_saw() {
+        use solana_svm_callback::TransactionProcessingCallback;
+
+        let GenesisConfigInfo {
+            genesis_config,
+            mint_keypair,
+            ..
+        } = create_genesis_config(10 * LAMPORTS_PER_SOL);
+        let (bank, _bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+        let payer = Keypair::new();
+        bank.transfer(LAMPORTS_PER_SOL, &mint_keypair, &payer.pubkey())
+            .unwrap();
+        let funded = bank.get_account(&payer.pubkey());
+        assert!(funded.is_some());
+        let accept = |_: u64, _: &Pubkey, _: usize| true;
+        let reject = |_: u64, _: &Pubkey, _: usize| false;
+        let load = |filter: &dyn Fn(u64, &Pubkey, usize) -> bool| {
+            bank.get_account_shared_data_if(&payer.pubkey(), filter)
+        };
+        let captured = |inputs: Option<LoadedInputs>| inputs.unwrap();
+
+        // Capture off: the filtered load as before.
+        assert_eq!(load(&accept), funded);
+        assert_eq!(load(&reject), None);
+        assert_eq!(take_loaded_inputs(), None);
+
+        // Capture on, no prefetch: the accounts-db state, also when the filter rejects it.
+        for (filter, returned) in [
+            (
+                &accept as &dyn Fn(u64, &Pubkey, usize) -> bool,
+                funded.clone(),
+            ),
+            (&reject, None),
+        ] {
+            start_loaded_inputs_capture();
+            assert_eq!(load(filter), returned);
+            assert_eq!(
+                captured(take_loaded_inputs()),
+                vec![(payer.pubkey(), funded.clone())]
+            );
+        }
+
+        // Capture on, prefetched as missing while accounts-db has it funded: the load saw `None`,
+        // so `None` is recorded (before the fix, the funded accounts-db state was).
+        let guard =
+            install_prefetched_accounts(bank.bank_id(), vec![(payer.pubkey(), None)], false);
+        start_loaded_inputs_capture();
+        assert_eq!(load(&accept), None);
+        assert_eq!(captured(take_loaded_inputs()), vec![(payer.pubkey(), None)]);
+        assert_eq!(guard.finish().hits, 1);
+
+        // Capture on, a prefetched state the filter rejects: that state is recorded.
+        let planted = Some(AccountSharedData::new(
+            2 * LAMPORTS_PER_SOL,
+            0,
+            &Pubkey::default(),
+        ));
+        let guard = install_prefetched_accounts(
+            bank.bank_id(),
+            vec![(payer.pubkey(), planted.clone())],
+            false,
+        );
+        start_loaded_inputs_capture();
+        assert_eq!(load(&reject), None);
+        assert_eq!(
+            captured(take_loaded_inputs()),
+            vec![(payer.pubkey(), planted)]
+        );
+        assert_eq!(guard.finish().hits, 1);
+
+        // End to end, through the SVM's fee payer load: a transfer paid by the funded account,
+        // executed early with its fee payer prefetched as missing, captures the fee payer as
+        // missing, so commit by value refuses it against the bank's (funded) state.
+        let tx = RuntimeTransaction::from_transaction_for_tests(system_transaction::transfer(
+            &payer,
+            &Pubkey::new_unique(),
+            LAMPORTS_PER_SOL / 2,
+            bank.last_blockhash(),
+        ));
+        let guard =
+            install_prefetched_accounts(bank.bank_id(), vec![(payer.pubkey(), None)], false);
+        start_loaded_inputs_capture();
+        drop(speculate(&bank, &tx));
+        let inputs = captured(take_loaded_inputs());
+        assert!(guard.finish().hits >= 1);
+        let fee_payer = inputs
+            .iter()
+            .find(|(address, _)| *address == payer.pubkey())
+            .map(|(_, account)| account.clone());
+        assert_eq!(fee_payer, Some(None));
+        // The guard is finished: `loaded_inputs_unchanged` compares against accounts-db.
+        assert!(!loaded_inputs_unchanged(&bank, &inputs));
     }
 
     /// Replay pipeline prefetch as the unified scheduler does it, with accounts the other

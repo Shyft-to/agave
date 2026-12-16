@@ -194,6 +194,11 @@ const REPLAY_PIPELINE_VERIFY_ENV: &str = "AGAVE_REPLAY_PIPELINE_VERIFY";
 /// `speculation::Preload`).
 #[cfg_attr(test, allow(dead_code))]
 const REPLAY_PRELOAD_ENV: &str = "AGAVE_REPLAY_PRELOAD";
+/// With `AGAVE_REPLAY_PRELOAD=1`: each early execution also takes, from its own
+/// preload, the accounts proven unchanged instead of loading them again (value
+/// `1`; see `speculation`'s "Preload reuse").
+#[cfg_attr(test, allow(dead_code))]
+const REPLAY_PRELOAD_REUSE_ENV: &str = "AGAVE_REPLAY_PRELOAD_REUSE";
 
 #[cfg_attr(test, allow(dead_code))]
 fn env_flag(name: &str) -> bool {
@@ -360,6 +365,9 @@ struct ReplayPipelineConfig {
     verify: bool,
     /// Preload blocked tasks' accounts (`AGAVE_REPLAY_PRELOAD`).
     preload: bool,
+    /// Early executions take accounts from their preload
+    /// (`AGAVE_REPLAY_PRELOAD_REUSE`); only with `preload`.
+    preload_reuse: bool,
     /// Tests only: every deferred finish panics.
     #[cfg(test)]
     panic_in_deferred_finish: bool,
@@ -779,17 +787,21 @@ where
         if env_flag(REPLAY_PIPELINE_ENV) {
             let verify = env_flag(REPLAY_PIPELINE_VERIFY_ENV);
             let preload = env_flag(REPLAY_PRELOAD_ENV);
+            let preload_reuse = env_flag(REPLAY_PRELOAD_REUSE_ENV);
             warn!(
                 "replay pipeline enabled ({REPLAY_PIPELINE_ENV}=1): transactions hand their \
                  account locks back before forwarding votes, updating the priority-fee cache and \
                  sending their status; with shadow replay, real executions take accounts proven \
                  unchanged from their early run (verified against accounts-db: {verify}, \
                  {REPLAY_PIPELINE_VERIFY_ENV}), and from a preload of blocked tasks' accounts \
-                 ({REPLAY_PRELOAD_ENV}: {preload})"
+                 ({REPLAY_PRELOAD_ENV}: {preload}); early executions take them from their preload \
+                 ({REPLAY_PRELOAD_REUSE_ENV}: {preload_reuse}, only with preload)"
             );
-            let _ = scheduler_pool
-                .replay_pipeline
-                .set(ReplayPipelineConfig { verify, preload });
+            let _ = scheduler_pool.replay_pipeline.set(ReplayPipelineConfig {
+                verify,
+                preload,
+                preload_reuse,
+            });
         }
         REPLAY_PIPELINE_ENABLED.set(if scheduler_pool.replay_pipeline.get().is_some() {
             1.0
@@ -2242,6 +2254,8 @@ impl<S: SpawnableScheduler<TH>, TH: TaskHandler> ThreadManager<S, TH> {
                         commit,
                         replay_pipeline.is_some(),
                         replay_pipeline.is_some_and(|config| config.preload),
+                        replay_pipeline.is_some_and(|config| config.preload_reuse),
+                        replay_pipeline.is_some_and(|config| config.verify),
                     );
                     self.speculation = Some(shared);
                     (
@@ -3354,6 +3368,8 @@ mod tests {
         BeforeThreadManagerDrop,
         BeforeEndSession,
         AfterSpeculated,
+        BeforeTask1Handled,
+        ReleaseTask1,
         ReleaseSpeculation,
         AfterFirstSpeculationAcked,
         ReleaseSecondSpeculation,
@@ -5723,7 +5739,10 @@ mod tests {
         assert_matches!(result, Ok(()));
     }
 
-    /// Real execution, but task 0 waits until task 1 was executed early.
+    /// Real execution, but task 0 waits until task 1 was executed early. Task 1 passes
+    /// `BeforeTask1Handled` then `ReleaseTask1` before executing (ignored unless a test lists
+    /// them): its handler only gets it after task 0 was reported finished, i.e. after task 0's
+    /// version bumps.
     #[derive(Debug)]
     struct StallUntilSpeculatedHandler;
     impl TaskHandler for StallUntilSpeculatedHandler {
@@ -5735,6 +5754,9 @@ mod tests {
         ) -> Result<TrackedCost> {
             if task.task_id() == 0 {
                 sleepless_testing::at(TestCheckPoint::AfterSpeculated);
+            } else if task.task_id() == 1 {
+                sleepless_testing::at(TestCheckPoint::BeforeTask1Handled);
+                sleepless_testing::at(TestCheckPoint::ReleaseTask1);
             }
             DefaultTaskHandler::handle(timings, scheduling_context, task, handler_context)
         }
@@ -5847,6 +5869,7 @@ mod tests {
         ReplayPipelineConfig {
             verify,
             preload: false,
+            preload_reuse: false,
             panic_in_deferred_finish: false,
         }
     }
@@ -5855,6 +5878,13 @@ mod tests {
         ReplayPipelineConfig {
             preload: true,
             ..replay_pipeline(verify)
+        }
+    }
+
+    fn replay_pipeline_with_preload_reuse(verify: bool) -> ReplayPipelineConfig {
+        ReplayPipelineConfig {
+            preload_reuse: true,
+            ..replay_pipeline_with_preload(verify)
         }
     }
 
@@ -6097,6 +6127,7 @@ mod tests {
             Some(ReplayPipelineConfig {
                 verify: false,
                 preload: false,
+                preload_reuse: false,
                 panic_in_deferred_finish: true,
             }),
             None,
@@ -6410,6 +6441,109 @@ mod tests {
             ]
         );
         assert_eq!(speculation.prefetch_counts(), PrefetchCounts::default());
+    }
+
+    // Preload reuse: tx1's early execution (while tx0 is held) takes all three of its preloaded
+    // accounts (its fee payer, its recipient, `shared`; none changed yet) instead of loading
+    // them (tx0 never changes `shared`: untouched, it is not bumped). Same bank hash as a normal
+    // replay, committing or comparing, with a false conflict (committed by version) and a true
+    // one (the mint pays for both: tx0 changes tx1's fee payer, so tx1's early result is stale
+    // and never committed).
+    #[test_case(false, false, false; "compare_trusted")]
+    #[test_case(false, false, true; "compare_verified")]
+    #[test_case(false, true, false; "compare_trusted_same_payer")]
+    #[test_case(false, true, true; "compare_verified_same_payer")]
+    #[test_case(true, false, false; "commit_trusted")]
+    #[test_case(true, false, true; "commit_verified")]
+    #[test_case(true, true, false; "commit_trusted_same_payer")]
+    #[test_case(true, true, true; "commit_verified_same_payer")]
+    fn test_replay_pipeline_preload_reuse(commit: bool, same_payer: bool, verify: bool) {
+        agave_logger::setup();
+
+        let keys = SharedLockPairKeys::new();
+        let speculation = pipeline_matches_normal_replay(
+            || shared_lock_pair_with(&keys, 100_000_000, same_payer, None),
+            replay_pipeline_with_preload_reuse(verify),
+            commit,
+            &[
+                &CheckPoint::BufferedOrDroppedTask(1),
+                &CheckPoint::Speculated(1),
+                &TestCheckPoint::AfterSpeculated,
+            ],
+            true,
+        );
+        let reused = if verify {
+            PrefetchCounts {
+                hits: 0,
+                verified: 3,
+                mismatches: 0,
+            }
+        } else {
+            PrefetchCounts {
+                hits: 3,
+                verified: 0,
+                mismatches: 0,
+            }
+        };
+        assert_eq!(speculation.reuse_counts(), reused);
+        assert_eq!(
+            speculation.count(speculation::Event::PreloadReused),
+            u64::from(!verify)
+        );
+        assert_eq!(
+            speculation.count(speculation::Event::PreloadReuseMismatch),
+            0
+        );
+        let mut expected = vec![(speculation::Event::Speculated, 1)];
+        if commit && !same_payer {
+            expected.push((speculation::Event::CommittedByVersion, 1));
+        }
+        expected.push((speculation::Event::Preloaded, 1));
+        assert_eq!(preload_counts(&speculation), expected);
+    }
+
+    // Preload reuse re-checks the versions right before the early execution: here it starts only
+    // after tx0 was committed (task 1's handler is held until then), so the mint, the fee payer of
+    // both and changed by tx0, is loaded again; tx1's recipient and the untouched `shared` are
+    // still taken from the preload. The real execution took the preload meanwhile, so the early
+    // result comes too late.
+    #[test]
+    fn test_replay_pipeline_preload_reuse_skips_changed() {
+        agave_logger::setup();
+
+        let keys = SharedLockPairKeys::new();
+        let speculation = pipeline_matches_normal_replay(
+            || shared_lock_pair_with(&keys, 100_000_000, true, None),
+            replay_pipeline_with_preload_reuse(false),
+            false,
+            &[
+                &CheckPoint::BufferedOrDroppedTask(1),
+                &CheckPoint::Preloaded(1),
+                &TestCheckPoint::AfterSpeculated,
+                &TestCheckPoint::BeforeTask1Handled,
+                &CheckPoint::BeforeEarlyExecution(1),
+                &CheckPoint::Speculated(1),
+                &TestCheckPoint::ReleaseTask1,
+            ],
+            true,
+        );
+        assert_eq!(
+            speculation.reuse_counts(),
+            PrefetchCounts {
+                hits: 2,
+                verified: 0,
+                mismatches: 0,
+            }
+        );
+        assert_eq!(speculation.count(speculation::Event::PreloadReused), 1);
+        assert_eq!(
+            preload_counts(&speculation),
+            [
+                (speculation::Event::TooLate, 1),
+                (speculation::Event::Preloaded, 1),
+                (speculation::Event::PreloadUsedWhilePending, 1),
+            ]
+        );
     }
 
     #[test_case(false; "trusted")]
