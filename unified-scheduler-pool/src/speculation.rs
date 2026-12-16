@@ -47,6 +47,19 @@
 //! executions by construction, so the input comparison below is biased for
 //! them unless the prefetch is verified (`AGAVE_REPLAY_PIPELINE_VERIFY=1`).
 //!
+//! Preload reuse (`AGAVE_REPLAY_PRELOAD_REUSE=1`, with preload): the early
+//! execution takes, from the task's own preload, the account keys (no programs)
+//! whose version is unchanged since the versions the result carries were read,
+//! BEFORE the preload's loads, instead of loading them again. The result keeps
+//! those versions, so a commit by version still proves that no commit touched
+//! these accounts after their values were loaded, and a commit by value re-reads
+//! the bank. Its captured `inputs` hold the preloaded values for those keys,
+//! which the real execution's prefetch can then take by the same rule. An early
+//! execution holds no locks, so in verify mode a commit can show as
+//! `preload_reuse_mismatch` without any error: one whose write lands after the
+//! preload's loads and whose version bump lands after the re-check, or one
+//! landing between the re-check and a load.
+//!
 //! Versions: every commit bumps the versions of the accounts it may have changed
 //! (`version_bump_set`) BEFORE the handler reports the task finished, with
 //! `Release`; an early execution reads the versions of all accounts its
@@ -78,10 +91,11 @@ use {
         bank::{Bank, BankId, LoadAndExecuteTransactionsOutput},
         transaction_execution::{
             LoadedInputs, PrefetchCounts, PrefetchedAccounts, TransactionEffects,
-            enable_committed_effects_capture, is_speculation_candidate, loaded_inputs_unchanged,
-            preload_account_keys, program_inputs, set_committed_effects_wanted,
-            start_loaded_inputs_capture, take_committed_effects, take_loaded_inputs,
-            transaction_effects, upgradeable_program_data,
+            enable_committed_effects_capture, install_prefetched_accounts,
+            is_speculation_candidate, loaded_inputs_unchanged, preload_account_keys,
+            program_inputs, set_committed_effects_wanted, start_loaded_inputs_capture,
+            take_committed_effects, take_loaded_inputs, transaction_effects,
+            upgradeable_program_data,
         },
     },
     solana_runtime_transaction::transaction_with_meta::TransactionWithMeta,
@@ -391,9 +405,13 @@ pub(crate) enum Event {
     TooLateAfterStart,
     /// Counted in addition to `Ineligible` when the compute-unit cap is the only reason.
     IneligibleCuLimit,
+    /// Preload reuse: an early execution was served at least one account from its preload.
+    PreloadReused,
+    /// Preload reuse, verify mode: preloaded accounts that differed from accounts-db.
+    PreloadReuseMismatch,
 }
 
-const EVENT_COUNT: usize = 31;
+const EVENT_COUNT: usize = 33;
 
 impl Event {
     fn label(self) -> &'static str {
@@ -429,6 +447,8 @@ impl Event {
             Self::PreloadMismatch => "preload_mismatch",
             Self::TooLateAfterStart => "too_late_after_start",
             Self::IneligibleCuLimit => "ineligible_cu_limit",
+            Self::PreloadReused => "preload_reused",
+            Self::PreloadReuseMismatch => "preload_reuse_mismatch",
         }
     }
 }
@@ -451,10 +471,11 @@ const BLOCKED_OUTCOME_COUNT: usize = 7;
 const _: () = assert!(BLOCKED_OUTCOME_COUNT == SHADOW_REPLAY_BLOCKED_OUTCOMES.len());
 
 /// What [`Speculator::preload`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PreloadStep {
-    /// A preload was stored in the task's entry.
-    Stored,
+    /// A preload was stored in the task's entry; with preload reuse on, a copy
+    /// of its accounts for the early execution.
+    Stored(Option<LoadedInputs>),
     /// Nothing stored: not a candidate, the session's budget spent, or the loads
     /// stopped (refused or cancelled). The early execution goes on.
     NotStored,
@@ -896,6 +917,9 @@ pub(crate) struct Speculation {
     /// Replay pipeline: prefetched accounts by outcome, as in
     /// `agave_replay_prefetch_accounts_total` (hit, verified, mismatch).
     prefetch_counts: [AtomicU64; 3],
+    /// Preload reuse: accounts early executions took from their own preload, by
+    /// outcome (hit, verified, mismatch; see `PrefetchCounts`).
+    reuse_counts: [AtomicU64; 3],
     /// Tests: the early execution of this task panics.
     #[cfg(test)]
     panic_on_task: Mutex<Option<OrderedTaskId>>,
@@ -920,8 +944,43 @@ impl Speculation {
             counts: std::array::from_fn(|_| AtomicU64::new(0)),
             outcome_counts: std::array::from_fn(|_| AtomicU64::new(0)),
             prefetch_counts: std::array::from_fn(|_| AtomicU64::new(0)),
+            reuse_counts: std::array::from_fn(|_| AtomicU64::new(0)),
             #[cfg(test)]
             panic_on_task: Mutex::default(),
+        }
+    }
+
+    /// Preload reuse: counts how one early execution used its preloaded
+    /// accounts. `preload_reused` only if one was actually served (not in verify
+    /// mode, where accounts-db's state is used); verify mismatches as
+    /// `preload_reuse_mismatch`.
+    fn record_reuse(&self, counts: PrefetchCounts) {
+        for (total, count) in
+            self.reuse_counts
+                .iter()
+                .zip([counts.hits, counts.verified, counts.mismatches])
+        {
+            total.fetch_add(count, Ordering::Relaxed);
+        }
+        if counts.hits > 0 {
+            self.record(Event::PreloadReused);
+        }
+        if counts.mismatches > 0 {
+            self.record_n(Event::PreloadReuseMismatch, counts.mismatches);
+        }
+    }
+
+    /// Preload reuse: this scheduler's reused accounts by outcome so far.
+    #[cfg(test)]
+    pub(crate) fn reuse_counts(&self) -> PrefetchCounts {
+        let [hits, verified, mismatches] = self
+            .reuse_counts
+            .each_ref()
+            .map(|count| count.load(Ordering::Relaxed));
+        PrefetchCounts {
+            hits,
+            verified,
+            mismatches,
         }
     }
 
@@ -1196,6 +1255,12 @@ pub(crate) fn new_speculation(
     prefetch: bool,
     // Preload (`AGAVE_REPLAY_PRELOAD`): only effective with `prefetch`.
     preload: bool,
+    // Preload reuse (`AGAVE_REPLAY_PRELOAD_REUSE`): early executions take accounts from their own
+    // preload; only effective with `preload` and `prefetch`.
+    preload_reuse: bool,
+    // `AGAVE_REPLAY_PIPELINE_VERIFY`: reused accounts are still loaded from accounts-db, which is
+    // used, and compared.
+    verify: bool,
 ) -> (
     Arc<Speculation>,
     SchedulerSpeculation,
@@ -1232,6 +1297,8 @@ pub(crate) fn new_speculation(
             max_compute_unit_limit,
             commit,
             preload: preload && prefetch,
+            preload_reuse: preload_reuse && preload && prefetch,
+            verify,
         },
     )
 }
@@ -1646,6 +1713,11 @@ pub(crate) struct Speculator {
     /// Preload each claimed task's accounts before its early execution (see
     /// [`Preload`]).
     preload: bool,
+    /// The early execution takes, from its preload, the accounts proven unchanged
+    /// (see `do_speculate`). Only with `preload`.
+    preload_reuse: bool,
+    /// Verify mode for reused accounts (see `install_prefetched_accounts`).
+    verify: bool,
 }
 
 impl Speculator {
@@ -1734,6 +1806,8 @@ impl Speculator {
         // below (still before its own loads). Sound, but older than reading them right before
         // the early execution, so with preload on more early results are judged stale.
         let mut preloaded = None;
+        // Preload reuse: the preloaded accounts, if stored and reuse is on.
+        let mut reusable = None;
         if self.preload {
             let read_start = Instant::now();
             let (lock_set, account_keys_len) = lock_set(transaction);
@@ -1755,7 +1829,10 @@ impl Speculator {
                     return Event::TooLate;
                 }
                 // Only a preload that was stored is timed (the others load nothing or stop early).
-                PreloadStep::Stored => parts.set(PART_PRELOAD, preload_start.elapsed()),
+                PreloadStep::Stored(accounts) => {
+                    parts.set(PART_PRELOAD, preload_start.elapsed());
+                    reusable = accounts;
+                }
                 PreloadStep::NotStored => {}
             }
             if self.shared.cancelled.load(Ordering::Relaxed) {
@@ -1784,11 +1861,30 @@ impl Speculator {
 
         sleepless_testing::at(CheckPoint::BeforeEarlyExecution(task.task_id()));
         let batch_start = Instant::now();
+        // Preload reuse, decided as late as possible: the preloaded accounts `prefetch_set` allows
+        // (account keys, no programs, version unchanged since `versions` were read). The result
+        // keeps `versions`, read BEFORE the preload's loads, and they must never be refreshed here:
+        // that is what makes committing a result computed from these values sound. A commit by
+        // version then proves no commit touched them since; otherwise a commit by value re-reads
+        // the bank (see the module doc). The capture records exactly the state each load used, a
+        // reused one included, also a fee payer the load filter rejected (see
+        // `Bank::get_account_shared_data_if`): never a fresh read, which a commit could have
+        // changed since.
+        let reuse = reusable
+            .map(|accounts| {
+                let changed = self.shared.versions.changed(&lock_set, &versions);
+                prefetch_set(&lock_set, &changed, account_keys_len, &accounts)
+            })
+            .filter(|accounts| !accounts.is_empty());
         let batch = bank.prepare_unlocked_batch_from_single_tx(transaction);
         let recording = self.commit.unwrap_or_default();
         parts.set(PART_PREPARE, prepare.saturating_add(batch_start.elapsed()));
         // Kept for `agave_shadow_replay_part_duration_us`; never merged into replay's timings.
         let mut timings = ExecuteTimings::default();
+        // Installed around the early execution only; uninstalled when finished (or dropped, also
+        // on panic).
+        let reuse_guard = reuse
+            .map(|accounts| install_prefetched_accounts(bank.bank_id(), accounts, self.verify));
         let start = Instant::now();
         start_loaded_inputs_capture();
         let output = bank.speculatively_load_and_execute_transactions(
@@ -1799,6 +1895,9 @@ impl Speculator {
         );
         // Taken right away, so the capture stops whatever the outcome.
         let inputs = take_loaded_inputs();
+        if let Some(guard) = reuse_guard {
+            self.shared.record_reuse(guard.finish());
+        }
         let total = start.elapsed();
         SHADOW_REPLAY_DURATION_US.observe(total.as_micros() as f64);
         let finish_start = Instant::now();
@@ -1873,6 +1972,8 @@ impl Speculator {
             u64::try_from(data_bytes).unwrap_or(u64::MAX),
             Ordering::Relaxed,
         );
+        // Preload reuse: a copy for the early execution (Arc-shared account data).
+        let reusable = self.preload_reuse.then(|| accounts.clone());
         let preload = Box::new(Preload {
             lock_set: lock_set.to_vec(),
             account_keys_len,
@@ -1884,7 +1985,7 @@ impl Speculator {
             Ok(()) => {
                 self.shared.record(Event::Preloaded);
                 sleepless_testing::at(CheckPoint::Preloaded(task.task_id()));
-                PreloadStep::Stored
+                PreloadStep::Stored(reusable)
             }
             // Dropped here, outside the table lock.
             Err(_preload) => PreloadStep::Taken,
@@ -2517,6 +2618,8 @@ mod tests {
             DEFAULT_MAX_IDLE_SLEEP,
             MAX_SPECULATIVE_COMPUTE_UNIT_LIMIT,
             None,
+            false,
+            false,
             false,
             false,
         );

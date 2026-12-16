@@ -7108,20 +7108,32 @@ impl TransactionProcessingCallback for Bank {
         pubkey: &Pubkey,
         load_filter: impl Fn(u64, &Pubkey, usize) -> bool,
     ) -> Option<AccountSharedData> {
+        let accepted = |account: &AccountSharedData| {
+            load_filter(account.lamports(), account.owner(), account.data().len())
+        };
+        // Shadow replay only (input capture started on this thread): load ONCE without the
+        // filter, through the prefetch as `get_account_shared_data` does, record exactly that
+        // state, and filter it here. Recording a second read instead could record a state this
+        // load never saw (a commit landing in between, or accounts-db's state while the
+        // prefetch served another one), and commit by value would then compare the wrong input.
+        // Same result as the filtered load: both return `None` for a zero-lamport account.
+        if crate::transaction_execution::loaded_inputs_capture_active() {
+            let account = crate::transaction_execution::load_account_with_prefetch(
+                self.bank_id,
+                pubkey,
+                || self.get_account(pubkey),
+            );
+            crate::transaction_execution::record_loaded_input(pubkey, || account.clone());
+            return account.filter(accepted);
+        }
         // Unified scheduler replay pipeline only: a no-op unless a prefetch was
         // installed on this thread around the current transaction's execution.
-        let account = crate::transaction_execution::load_account_with_prefetch_if(
+        crate::transaction_execution::load_account_with_prefetch_if(
             self.bank_id,
             pubkey,
-            |account| load_filter(account.lamports(), account.owner(), account.data().len()),
+            accepted,
             || self.get_account_if(pubkey, &load_filter),
-        );
-        // Shadow replay only: a no-op unless input capture was started on this thread. Records
-        // the account's state even if `load_filter` rejected it.
-        crate::transaction_execution::record_loaded_input(pubkey, || {
-            account.clone().or_else(|| self.get_account(pubkey))
-        });
-        account
+        )
     }
 }
 

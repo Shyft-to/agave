@@ -567,7 +567,15 @@ pub static SHADOW_REPLAY_ENABLED: LazyLock<prometheus::Gauge> = LazyLock::new(||
 ///   (usually its early execution running; any early result is discarded);
 /// - `preload_mismatch`: verify mode, accounts from a preload that differed from
 ///   accounts-db (also counted in `agave_replay_prefetch_accounts_total`). Must
-///   stay 0.
+///   stay 0;
+/// - `preload_reused` (`AGAVE_REPLAY_PRELOAD_REUSE=1`): an early execution took
+///   accounts from its own preload instead of loading them (not in verify mode);
+/// - `preload_reuse_mismatch`: verify mode, accounts an early execution took from
+///   its preload that differed from accounts-db. The early execution holds no
+///   locks, so a commit counts here without being an error: one whose write
+///   lands after the preload's loads and whose version bump lands after the
+///   early execution's version re-check, or one landing between that re-check
+///   and the load. A rate, not a must-be-zero check.
 ///
 /// With preload on, the early execution reuses the versions read before the
 /// preload (older than without it), so `stale_*` may rise and `valid_*` /
