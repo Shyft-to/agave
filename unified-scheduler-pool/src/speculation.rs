@@ -1876,6 +1876,11 @@ impl Speculator {
                 prefetch_set(&lock_set, &changed, account_keys_len, &accounts)
             })
             .filter(|accounts| !accounts.is_empty());
+        // Tests only (empty functions otherwise), passed whether or not anything is reused: lets a
+        // test land a conflicting commit between the reuse decision and the early execution's
+        // loads.
+        sleepless_testing::at(CheckPoint::ReuseDecided(task.task_id()));
+        sleepless_testing::at(CheckPoint::BeforeEarlyExecutionLoads(task.task_id()));
         let batch = bank.prepare_unlocked_batch_from_single_tx(transaction);
         let recording = self.commit.unwrap_or_default();
         parts.set(PART_PREPARE, prepare.saturating_add(batch_start.elapsed()));
