@@ -100,6 +100,8 @@ enum CheckPoint<'a> {
     SpeculationStarted(OrderedTaskId),
     Preloaded(OrderedTaskId),
     BeforeEarlyExecution(OrderedTaskId),
+    ReuseDecided(OrderedTaskId),
+    BeforeEarlyExecutionLoads(OrderedTaskId),
     Speculated(OrderedTaskId),
     SpeculationAcked(OrderedTaskId),
     SpeculationDrained(OrderedTaskId),
@@ -6497,6 +6499,84 @@ mod tests {
                 (speculation::Event::PreloadUsedWhilePending, 1),
             ]
         );
+    }
+
+    // The race the fee-payer capture fix closes, made deterministic. tx0 funds a new account F;
+    // tx1 is paid by F, so it is blocked behind tx0 (both write-lock F). tx1's preload records F
+    // as missing, and its reuse decision keeps F (unchanged by version yet). Then tx0 commits:
+    // only its accounts-db write is ordered before tx1's early loads (`TaskHandled(0)`); its
+    // version bump may run alongside them, and is done before tx1's commit decision (task 1 is
+    // only dispatched after task 0's handler hands it back). tx1's early execution takes F from
+    // its preload as missing: a SIMD-0290 no-op. Its stored early result must not be committed:
+    // the capture holds F as the early execution saw it (missing), so the by-value check against
+    // the funded F refuses it and tx1 executes normally. (Before the fix, a second, fresh read
+    // captured the funded F, the no-op was committed and the bank hash differed.)
+    #[test]
+    fn test_replay_pipeline_preload_reuse_funded_fee_payer() {
+        agave_logger::setup();
+
+        let keys = SharedLockPairKeys::new();
+        let setup = || {
+            let GenesisConfigInfo {
+                genesis_config,
+                mint_keypair,
+                ..
+            } = &keys.genesis;
+            let bank = Bank::new_for_tests(genesis_config);
+            let (bank, bank_forks) = setup_dummy_fork_graph(bank);
+            // Unfunded until tx0.
+            let payer = &keys.other_payer;
+            let tx0 = ReplayTransaction::from(system_transaction::transfer(
+                mint_keypair,
+                &address_of(payer),
+                1_000_000_000,
+                genesis_config.hash(),
+            ));
+            let tx1 = ReplayTransaction::from(system_transaction::transfer(
+                payer,
+                &keys.recipients[1],
+                100_000_000,
+                genesis_config.hash(),
+            ));
+            (bank, bank_forks, tx0, tx1)
+        };
+        let speculation = pipeline_matches_normal_replay(
+            setup,
+            replay_pipeline_with_preload_reuse(false),
+            true,
+            &[
+                &CheckPoint::BufferedOrDroppedTask(1),
+                &CheckPoint::ReuseDecided(1),
+                &TestCheckPoint::AfterSpeculated,
+                &CheckPoint::TaskHandled(0),
+                &CheckPoint::BeforeEarlyExecutionLoads(1),
+                &CheckPoint::Speculated(1),
+                &CheckPoint::BeforeDeferredFinish(0),
+            ],
+            true,
+        );
+        // The early execution took F (missing) from its preload: its fee-payer load, then, as
+        // commit mode records balances, F and the recipient again for the pre-balances
+        // (`collect_pre_balances` runs for a no-op too).
+        assert_eq!(
+            speculation.reuse_counts(),
+            PrefetchCounts {
+                hits: 3,
+                verified: 0,
+                mismatches: 0,
+            }
+        );
+        assert_eq!(speculation.count(speculation::Event::PreloadReused), 1);
+        assert_eq!(speculation.count(speculation::Event::Speculated), 1);
+        assert_eq!(speculation.count(speculation::Event::NotProcessed), 0);
+        // Not committed: refused by value (F changed), then executed and compared (the no-op
+        // differs from the real execution).
+        assert_no_commit(&speculation);
+        assert_eq!(
+            speculation.outcome_count(speculation::BlockedOutcome::StaleValues),
+            1
+        );
+        assert_eq!(speculation.count(speculation::Event::StaleMismatch), 1);
     }
 
     #[test_case(false; "trusted")]

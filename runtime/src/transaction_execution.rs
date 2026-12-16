@@ -3164,6 +3164,36 @@ mod tests {
         assert_eq!(captured(take_loaded_inputs()), vec![(payer.pubkey(), None)]);
         assert_eq!(guard.finish().hits, 1);
 
+        // The same in verify mode: accounts-db's (funded) state is what the load saw, returned and
+        // recorded, and the prefetched one counted as a mismatch.
+        let guard = install_prefetched_accounts(bank.bank_id(), vec![(payer.pubkey(), None)], true);
+        start_loaded_inputs_capture();
+        assert_eq!(load(&accept), funded);
+        assert_eq!(
+            captured(take_loaded_inputs()),
+            vec![(payer.pubkey(), funded.clone())]
+        );
+        assert_eq!(
+            guard.finish(),
+            PrefetchCounts {
+                hits: 0,
+                verified: 0,
+                mismatches: 1
+            }
+        );
+
+        // A zero-lamport account: missing for the filtered load and for the unfiltered one, with
+        // capture off and on (the filter is never applied to it), and recorded as missing.
+        let drained = Pubkey::new_unique();
+        bank.store_account(
+            &drained,
+            &AccountSharedData::new(0, 0, &solana_sdk_ids::system_program::id()),
+        );
+        assert_eq!(bank.get_account_shared_data_if(&drained, accept), None);
+        start_loaded_inputs_capture();
+        assert_eq!(bank.get_account_shared_data_if(&drained, accept), None);
+        assert_eq!(captured(take_loaded_inputs()), vec![(drained, None)]);
+
         // Capture on, a prefetched state the filter rejects: that state is recorded.
         let planted = Some(AccountSharedData::new(
             2 * LAMPORTS_PER_SOL,
@@ -3195,8 +3225,13 @@ mod tests {
         let guard =
             install_prefetched_accounts(bank.bank_id(), vec![(payer.pubkey(), None)], false);
         start_loaded_inputs_capture();
-        drop(speculate(&bank, &tx));
+        let output = speculate(&bank, &tx);
         let inputs = captured(take_loaded_inputs());
+        // The execution used the missing fee payer: a SIMD-0290 no-op.
+        assert_matches!(
+            output.processing_results[0],
+            Ok(ProcessedTransaction::NoOp(_))
+        );
         assert!(guard.finish().hits >= 1);
         let fee_payer = inputs
             .iter()
