@@ -2524,24 +2524,22 @@ impl JsonRpcRequestProcessor {
         sort_results: bool,
     ) -> RpcCustomResult<Vec<(Pubkey, AccountSharedData)>> {
         optimize_filters(&mut filters);
-        let custom_index: Option<IndexKey> = filters.iter().find_map(|f| {
-            if let RpcFilterType::Memcmp(memcmp) = f {
-                if self
-                    .config
-                    .account_indexes
-                    .contains(&AccountIndex::Custom(program_id, memcmp.offset()))
-                {
-                    let pubkey: [u8; 32] = memcmp.bytes().unwrap().as_slice().try_into().unwrap();
-                    Some(IndexKey::Custom(
-                        (program_id, memcmp.offset()),
-                        Pubkey::new_from_array(pubkey),
-                    ))
-                } else {
-                    None
-                }
-            } else {
-                None
+        // Custom indexes are keyed by pubkey, so only a 32-byte memcmp can be looked up in one.
+        // Filters of any other length fall through to the scans below.
+        let custom_index = filters.iter().find_map(|filter| {
+            let RpcFilterType::Memcmp(memcmp) = filter else {
+                return None;
+            };
+            let offset = memcmp.offset();
+            if !self
+                .config
+                .account_indexes
+                .contains(&AccountIndex::Custom(program_id, offset))
+            {
+                return None;
             }
+            let key = Pubkey::try_from(memcmp.bytes()?.as_slice()).ok()?;
+            Some(IndexKey::Custom((program_id, offset), key))
         });
 
         if let Some(index_key) = custom_index {
@@ -6952,6 +6950,68 @@ pub mod tests {
             result.value, expected,
             "should use data slice if parsing fails"
         );
+    }
+
+    #[test]
+    fn test_rpc_get_program_accounts_custom_index() {
+        const OFFSET: usize = 8;
+        let program_id = Pubkey::new_unique();
+        let index = AccountIndex::Custom(program_id, OFFSET);
+        let rpc = RpcHandler::start_with_config(JsonRpcConfig {
+            account_indexes: AccountSecondaryIndexes {
+                indexes: HashSet::from([index.clone()]),
+                ..AccountSecondaryIndexes::default()
+            },
+            ..JsonRpcConfig::default()
+        });
+        let bank = rpc.working_bank();
+
+        let indexed_key = Pubkey::new_from_array([7; 32]);
+        let store = |key: Pubkey| {
+            let address = Pubkey::new_unique();
+            let mut data = vec![0; OFFSET + 64];
+            data[OFFSET..OFFSET + 32].copy_from_slice(key.as_ref());
+            let mut account = AccountSharedData::new(42, data.len(), &program_id);
+            account.set_data_from_slice(&data);
+            bank.store_account(&address, &account);
+            address.to_string()
+        };
+        let matching = store(indexed_key);
+        store(Pubkey::new_from_array([9; 32]));
+        assert_eq!(
+            bank.rc
+                .accounts
+                .accounts_db
+                .accounts_index
+                .get_index_key_size(&index, &indexed_key),
+            Some(1)
+        );
+
+        let query = |bytes: &[u8]| {
+            let request = create_test_request(
+                "getProgramAccounts",
+                Some(json!([
+                    program_id.to_string(),
+                    {"filters": [{"memcmp": {"offset": OFFSET, "bytes": bytes}}]},
+                ])),
+            );
+            let accounts: Vec<RpcKeyedAccount> =
+                parse_success_result(rpc.handle_request_sync(request));
+            accounts
+                .into_iter()
+                .map(|account| account.pubkey)
+                .collect::<Vec<_>>()
+        };
+
+        // A full pubkey can be looked up in the custom index
+        assert_eq!(query(&[7; 32]), vec![matching.clone()]);
+        assert!(query(&[8; 32]).is_empty());
+
+        // Any other length cannot be an index key, and must fall back to a scan
+        assert_eq!(query(&[7; 4]), vec![matching.clone()]);
+        let mut longer = vec![7; 32];
+        longer.extend([0; 8]);
+        assert_eq!(query(&longer), vec![matching]);
     }
 
     #[test]
