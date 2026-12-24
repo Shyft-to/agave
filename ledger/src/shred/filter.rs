@@ -13,6 +13,7 @@ use {
     itertools::Itertools,
     solana_clock::Slot,
     solana_epoch_schedule::EpochSchedule,
+    solana_hash::Hash,
     solana_perf::packet::BytesPacket,
     solana_pubkey::Pubkey,
     solana_runtime::bank::Bank,
@@ -631,19 +632,32 @@ impl ShredRecoveryContext {
     ///
     /// Once SIMD-0504 is active, received shreds may carry different signatures
     /// over the same Merkle root.
+    #[cfg(any(test, feature = "dev-context-only-utils"))]
     pub(crate) fn rebuild_erasure_batch<T: IntoIterator<Item = Shred>>(
+        &mut self,
+        shreds: T,
+    ) -> Result<ErasureBatch, Error> {
+        self.rebuild_erasure_batch_with_leaves(shreds.into_iter().map(|shred| (shred, None)))
+    }
+
+    /// As [`Self::rebuild_erasure_batch`], with each shred's Merkle leaf if
+    /// already known (see [`merkle::merkle_leaf`]); a given leaf must have been
+    /// computed from that shred's payload.
+    pub(crate) fn rebuild_erasure_batch_with_leaves<
+        T: IntoIterator<Item = (Shred, Option<Hash>)>,
+    >(
         &mut self,
         shreds: T,
     ) -> Result<ErasureBatch, Error> {
         let shreds: Vec<_> = shreds
             .into_iter()
-            .filter(|shred| !self.shred_filter_ctx.should_discard_shred(shred.payload()))
+            .filter(|(shred, _)| !self.shred_filter_ctx.should_discard_shred(shred.payload()))
             .collect();
         let must_match_signatures = !shreds
             .first()
-            .is_some_and(|shred| self.is_stricter_shred_validation_active(shred.slot()));
+            .is_some_and(|(shred, _)| self.is_stricter_shred_validation_active(shred.slot()));
 
-        merkle::rebuild_erasure_batch_with_buffer(
+        merkle::rebuild_erasure_batch_with_leaves(
             shreds,
             must_match_signatures,
             &mut self.parity_buffer,

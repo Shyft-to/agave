@@ -761,11 +761,11 @@ struct ReferenceHeaders {
 
 /// Extracts the headers we expect to see for shreds in this FEC set
 ///
-/// Expects shreds to be sorted by their erasure shard index.
-fn get_reference_headers(shreds: &[Shred]) -> Result<ReferenceHeaders, Error> {
+/// Expects the last of the shreds sorted by their erasure shard index.
+fn get_reference_headers(last_shred: Option<&Shred>) -> Result<ReferenceHeaders, Error> {
     // By the sorting order, the last shred is a coding shred if any coding
     // shred is present.
-    let Some(shred) = shreds.last() else {
+    let Some(shred) = last_shred else {
         return Err(Error::from(TooFewShardsPresent));
     };
     let index = match shred {
@@ -828,28 +828,54 @@ pub(super) fn rebuild_erasure_batch(
 /// Merkle proofs of received shreds are checked against the rebuilt tree.
 ///
 /// `parity_buffer` is scratch space for the parity check, reused across calls.
+#[cfg(test)]
 pub(super) fn rebuild_erasure_batch_with_buffer(
-    mut shreds: Vec<Shred>,
+    shreds: Vec<Shred>,
+    must_match_signatures: bool,
+    parity_buffer: &mut Vec<u8>,
+) -> Result<ErasureBatch, Error> {
+    let shreds = shreds.into_iter().map(|shred| (shred, None)).collect();
+    rebuild_erasure_batch_with_leaves(shreds, must_match_signatures, parity_buffer)
+}
+
+/// Returns the shred's Merkle leaf: the hash its position in the erasure
+/// batch's Merkle tree is built from.
+pub(crate) fn merkle_leaf(shred: &Shred) -> Result<Hash, Error> {
+    shred.merkle_node()
+}
+
+/// As [`rebuild_erasure_batch_with_buffer`], with each shred's Merkle leaf
+/// (see [`merkle_leaf`]) if already known, so it is not hashed again. A given
+/// leaf must have been computed from that shred's payload.
+pub(super) fn rebuild_erasure_batch_with_leaves(
+    mut shreds: Vec<(Shred, Option<Hash>)>,
     must_match_signatures: bool,
     parity_buffer: &mut Vec<u8>,
 ) -> Result<ErasureBatch, Error> {
     // Sort shreds by their erasure shard index.
     // In particular this places all data shreds before coding shreds.
     let is_sorted = |(a, b)| cmp_shred_erasure_shard_index(a, b).is_le();
-    if !shreds.iter().tuple_windows().all(is_sorted) {
-        shreds.sort_unstable_by(cmp_shred_erasure_shard_index);
+    if !shreds
+        .iter()
+        .map(|(shred, _)| shred)
+        .tuple_windows()
+        .all(is_sorted)
+    {
+        shreds.sort_unstable_by(|(a, _), (b, _)| cmp_shred_erasure_shard_index(a, b));
     }
     let ReferenceHeaders {
         common_header,
         merkle_root,
         chained_merkle_root,
-    } = get_reference_headers(&shreds)?;
+    } = get_reference_headers(shreds.last().map(|(shred, _)| shred))?;
     debug_assert_matches!(common_header.shred_variant, ShredVariant::MerkleCode { .. });
     // Headers of the received shreds are not checked for consistency here,
     // see ErasureBatch::check_fec_set.
     let num_shards = SHREDS_PER_FEC_BLOCK;
     // Identify which shreds are missing and create stub shreds in their place.
     let mut mask = [false; SHREDS_PER_FEC_BLOCK];
+    // Known Merkle leaves of the received shreds, by erasure shard index.
+    let mut leaves: [Option<Hash>; SHREDS_PER_FEC_BLOCK] = [None; SHREDS_PER_FEC_BLOCK];
     let mut shreds: Box<[Shred; SHREDS_PER_FEC_BLOCK]> = {
         let make_stub_shred = |erasure_shard_index| {
             make_stub_shred(erasure_shard_index, &common_header, &chained_merkle_root)
@@ -857,7 +883,7 @@ pub(super) fn rebuild_erasure_batch_with_buffer(
         let mut batch = Vec::with_capacity(num_shards);
         // By the sorting logic earlier above, this visits shreds in the order
         // of their erasure shard index.
-        for shred in shreds {
+        for (shred, leaf) in shreds {
             if must_match_signatures && shred.signature() != &common_header.signature {
                 return Err(Error::InvalidMerkleRoot);
             }
@@ -871,6 +897,7 @@ pub(super) fn rebuild_erasure_batch_with_buffer(
                 batch.push(make_stub_shred(batch.len())?);
             }
             mask[erasure_shard_index] = true;
+            leaves[erasure_shard_index] = leaf;
             batch.push(shred);
         }
         // Push stub shreds as placeholder for the missing shreds at the end.
@@ -922,7 +949,15 @@ pub(super) fn rebuild_erasure_batch_with_buffer(
                 }
                 shred.sanitize()?;
             }
-            shred.merkle_node()
+            // Reconstruction never writes received shards, so a received
+            // shred's known leaf still matches its payload.
+            match leaves[index] {
+                Some(leaf) if *mask => {
+                    debug_assert_eq!(shred.merkle_node().ok(), Some(leaf));
+                    Ok(leaf)
+                }
+                _ => shred.merkle_node(),
+            }
         });
     let tree = MerkleTree::try_new(nodes)?;
     // The attached signature verifies only if we obtain the same Merkle root.
@@ -1927,6 +1962,40 @@ mod test {
                 } = rebuild_erasure_batch(subset).unwrap();
                 assert_eq!(shreds[..], batch);
                 assert_eq!(received.iter().filter(|&&r| r).count(), size);
+            }
+        }
+    }
+
+    /// Known Merkle leaves, given for some of the received shreds, give the
+    /// same rebuilt batch as hashing every received shred.
+    #[test_case(false)]
+    #[test_case(true)]
+    fn test_rebuild_erasure_batch_with_leaves(resigning: bool) {
+        let mut rng = rand::rng();
+        let batches = make_erasure_batches_for_tests(&mut rng, resigning, 0, 0);
+        for batch in batches {
+            for size in [DATA_SHREDS_PER_FEC_BLOCK, 48, SHREDS_PER_FEC_BLOCK] {
+                let mut subset = batch.clone();
+                subset.shuffle(&mut rng);
+                subset.truncate(size);
+                let with_leaves: Vec<_> = subset
+                    .iter()
+                    .map(|shred| {
+                        let leaf = rng.random_bool(0.5).then(|| merkle_leaf(shred).unwrap());
+                        (shred.clone(), leaf)
+                    })
+                    .collect();
+                let must_match_signatures = true;
+                let expected = rebuild_erasure_batch(subset).unwrap();
+                let rebuilt = rebuild_erasure_batch_with_leaves(
+                    with_leaves,
+                    must_match_signatures,
+                    &mut Vec::new(),
+                )
+                .unwrap();
+                assert_eq!(rebuilt.shreds[..], expected.shreds[..]);
+                assert_eq!(rebuilt.received, expected.received);
+                assert_eq!(rebuilt.shreds[..], batch[..]);
             }
         }
     }

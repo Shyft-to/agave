@@ -21,7 +21,7 @@ use {
             self, DATA_SHREDS_PER_FEC_BLOCK, ErasureSetId, Payload, ProcessShredsStats, Shred,
             ShredFlags, ShredId, ShredType, Shredder,
             filter::ShredRecoveryContext,
-            merkle::{ErasureBatch, FecSetViolation},
+            merkle::FecSetViolation,
             merkle_tree::{MerkleTree, SIZE_OF_MERKLE_PROOF_ENTRY, get_proof_size},
         },
         slot_stats::{ShredSource, SlotsStats},
@@ -93,6 +93,7 @@ use {
             Arc, Mutex, MutexGuard, OnceLock, RwLock,
             atomic::{AtomicBool, AtomicU64, Ordering},
         },
+        time::Instant,
     },
     tar,
     tempfile::{Builder, TempDir},
@@ -104,6 +105,8 @@ pub mod blockstore_purge;
 pub mod cleanup_service;
 pub mod column;
 pub mod error;
+mod recovery_shred_cache;
+use recovery_shred_cache::{CachedShred, RecoveryShredCache};
 pub use {
     crate::{
         blockstore::error::{BlockstoreError, Result},
@@ -125,6 +128,11 @@ pub const MAX_COMPLETED_SLOTS_IN_CHANNEL: usize = 100_000;
 /// that Tower validators do not pay a large idle-memory cost for the channel.
 pub const MAX_UPDATE_PARENT_SIGNALS: usize = 4_096;
 const GENESIS_BLOCK_MARKER_SHRED_INDEX: u64 = DATA_SHREDS_PER_FEC_BLOCK as u64;
+// Where erasure recovery gathered a shred from, indexed as
+// `solana_metrics::pipeline_metrics::SHRED_RECOVERY_SOURCES`.
+const RECOVERY_SOURCE_BATCH: usize = 0;
+const RECOVERY_SOURCE_BLOCKSTORE: usize = 1;
+const RECOVERY_SOURCE_MEMORY: usize = 2;
 // Update parent events are expected to be rare, so a small cache to avoid
 // hitting blockstore should suffice here. The "DoS" attack to cause cache churn
 // and misses is also expensive because it would involve malicious leader giving
@@ -457,6 +465,11 @@ pub struct Blockstore {
     /// many slots are ever marked dead across this process's lifetime -- a
     /// vanishingly small fraction of all slots.
     dead_slots_cache: DashSet<Slot>,
+    /// In-memory copies of recently inserted `Original` shreds, with their
+    /// Merkle leaves, for erasure recovery (`AGAVE_RECOVERY_SHRED_CACHE=1`,
+    /// else `None`). See `recovery_shred_cache` for why it stays consistent
+    /// with the shred columns.
+    recovery_shred_cache: Option<Mutex<RecoveryShredCache>>,
     certificate_forwarder: OnceLock<CertificateForwarder>,
     pub lowest_cleanup_slot: RwLock<Slot>,
     // A sender that feeds into the BlockstoreCleanupService request channel
@@ -513,6 +526,8 @@ struct ShredInsertionTracker<'a, 'batch> {
     newly_completed_data_sets: Vec<CompletedDataSetInfo>,
     // First slot for which SIMD-0504 is effective, if known
     stricter_shred_validation_from: Option<Slot>,
+    // Erasure sets successfully rebuilt by recovery in this insert call
+    rebuilt_erasure_sets: Vec<ErasureSetId>,
 }
 
 impl<'batch> ShredInsertionTracker<'_, 'batch> {
@@ -528,6 +543,7 @@ impl<'batch> ShredInsertionTracker<'_, 'batch> {
             index_meta_time_us: 0,
             newly_completed_data_sets: vec![],
             stricter_shred_validation_from: None,
+            rebuilt_erasure_sets: vec![],
         }
     }
 }
@@ -817,6 +833,9 @@ impl Blockstore {
 
         measure.stop();
         info!("Opening blockstore done; {measure}");
+        let recovery_shred_cache_enabled = recovery_shred_cache::enabled_from_env();
+        solana_metrics::pipeline_metrics::RECOVERY_SHRED_CACHE_ENABLED
+            .set(f64::from(u8::from(recovery_shred_cache_enabled)));
         let blockstore = Blockstore {
             ledger_path: ledger_path.to_path_buf(),
             db,
@@ -853,6 +872,8 @@ impl Blockstore {
                 UPDATE_PARENT_SHRED_PARENT_CACHE_CAPACITY,
             )),
             dead_slots_cache: DashSet::new(),
+            recovery_shred_cache: recovery_shred_cache_enabled
+                .then(|| Mutex::new(RecoveryShredCache::default())),
             certificate_forwarder: OnceLock::new(),
             insert_shreds_lock: Mutex::<()>::default(),
             switch_block_lock: SwitchBlockLock(FairMutex::new(())),
@@ -1551,23 +1572,29 @@ impl Blockstore {
         false
     }
 
-    /// Return the available data shreds for recovery.
+    /// Return the available data shreds for recovery, each with its Merkle
+    /// leaf if known and its source (a `RECOVERY_SOURCE_*` index).
     /// Note: that we do not do recovery on the Alternate shred columns
     fn get_recovery_data_shreds<'a>(
         &'a self,
         index: &'a Index,
         erasure_set: ErasureSetId,
         prev_inserted_shreds: &'a HashMap<(BlockLocation, ShredId), Cow<'_, Shred>>,
-    ) -> impl Iterator<Item = Shred> + 'a {
+        cache: Option<&'a HashMap<ShredId, CachedShred>>,
+    ) -> impl Iterator<Item = (Shred, Option<Hash>, usize)> + 'a {
         let slot = index.slot;
         erasure_set.data_shred_indices().filter_map(move |i| {
             let key = ShredId::new(slot, i, ShredType::Data);
             if let Some(shred) = prev_inserted_shreds.get(&(BlockLocation::Original, key)) {
-                return Some(shred.as_ref().clone());
+                return Some((shred.as_ref().clone(), None, RECOVERY_SOURCE_BATCH));
             }
             let i = u64::from(i);
             if !index.data().contains(i) {
                 return None;
+            }
+            if let Some(cached) = cache.and_then(|cache| cache.get(&key)) {
+                let leaf = Some(cached.merkle_leaf);
+                return Some((cached.shred.clone(), leaf, RECOVERY_SOURCE_MEMORY));
             }
             match self.data_shred_cf.get_bytes((slot, i)).unwrap() {
                 None => {
@@ -1578,27 +1605,35 @@ impl Blockstore {
                     );
                     None
                 }
-                Some(data) => Shred::new_from_serialized_shred(data).ok(),
+                Some(data) => Shred::new_from_serialized_shred(data)
+                    .ok()
+                    .map(|shred| (shred, None, RECOVERY_SOURCE_BLOCKSTORE)),
             }
         })
     }
 
-    /// Return the available coding shreds for recovery.
+    /// Return the available coding shreds for recovery, as
+    /// [`Self::get_recovery_data_shreds`].
     /// Note: that we do not do recovery on the Alternate shred columns
     fn get_recovery_coding_shreds<'a>(
         &'a self,
         index: &'a Index,
         erasure_meta: &'a ErasureMeta,
         prev_inserted_shreds: &'a HashMap<(BlockLocation, ShredId), Cow<'_, Shred>>,
-    ) -> impl Iterator<Item = Shred> + 'a {
+        cache: Option<&'a HashMap<ShredId, CachedShred>>,
+    ) -> impl Iterator<Item = (Shred, Option<Hash>, usize)> + 'a {
         let slot = index.slot;
         erasure_meta.coding_shreds_indices().filter_map(move |i| {
             let key = ShredId::new(slot, u32::try_from(i).unwrap(), ShredType::Code);
             if let Some(shred) = prev_inserted_shreds.get(&(BlockLocation::Original, key)) {
-                return Some(shred.as_ref().clone());
+                return Some((shred.as_ref().clone(), None, RECOVERY_SOURCE_BATCH));
             }
             if !index.coding().contains(i) {
                 return None;
+            }
+            if let Some(cached) = cache.and_then(|cache| cache.get(&key)) {
+                let leaf = Some(cached.merkle_leaf);
+                return Some((cached.shred.clone(), leaf, RECOVERY_SOURCE_MEMORY));
             }
             match self.code_shred_cf.get_bytes((slot, i)).unwrap() {
                 None => {
@@ -1609,27 +1644,97 @@ impl Blockstore {
                     );
                     None
                 }
-                Some(code) => Shred::new_from_serialized_shred(code).ok(),
+                Some(code) => Shred::new_from_serialized_shred(code)
+                    .ok()
+                    .map(|shred| (shred, None, RECOVERY_SOURCE_BLOCKSTORE)),
             }
         })
     }
 
-    /// Rebuilds the whole erasure batch of `erasure_set` from the shreds
-    /// available in blockstore, applying filters to them.
+    /// Gathers the shreds available to rebuild the erasure batch of
+    /// `erasure_set` (data shreds, then coding shreds), each from this insert
+    /// batch, else (after the index check) the recovery shred cache, else
+    /// RocksDB. Returns them with their Merkle leaves if known, and how many
+    /// came from each source (indexed as `SHRED_RECOVERY_SOURCES`).
     /// Note: that we do not do recovery on the Alternate shred columns
-    fn rebuild_erasure_batch(
+    fn gather_recovery_shreds(
         &self,
         index: &Index,
         erasure_set: ErasureSetId,
         erasure_meta: Option<&ErasureMeta>,
         prev_inserted_shreds: &HashMap<(BlockLocation, ShredId), Cow<'_, Shred>>,
-        shred_recovery_ctx: &mut ShredRecoveryContext,
-    ) -> std::result::Result<ErasureBatch, shred::Error> {
-        let data = self.get_recovery_data_shreds(index, erasure_set, prev_inserted_shreds);
-        let code = erasure_meta.into_iter().flat_map(|erasure_meta| {
-            self.get_recovery_coding_shreds(index, erasure_meta, prev_inserted_shreds)
+    ) -> (
+        Vec<(Shred, Option<Hash>)>,
+        [u64; solana_metrics::pipeline_metrics::SHRED_RECOVERY_SOURCES.len()],
+    ) {
+        // Snapshot the set's cached shreds and release the lock before any
+        // RocksDB read.
+        let cached = self.recovery_shred_cache.as_ref().and_then(|cache| {
+            let cache = cache.lock().unwrap();
+            cache.set_snapshot(erasure_set)
         });
-        shred_recovery_ctx.rebuild_erasure_batch(data.chain(code))
+        let cache = cached.as_ref();
+        let data = self.get_recovery_data_shreds(index, erasure_set, prev_inserted_shreds, cache);
+        let code = erasure_meta.into_iter().flat_map(|erasure_meta| {
+            self.get_recovery_coding_shreds(index, erasure_meta, prev_inserted_shreds, cache)
+        });
+        let mut counts = [0; solana_metrics::pipeline_metrics::SHRED_RECOVERY_SOURCES.len()];
+        let shreds = data
+            .chain(code)
+            .map(|(shred, leaf, source)| {
+                counts[source] += 1;
+                (shred, leaf)
+            })
+            .collect();
+        (shreds, counts)
+    }
+
+    /// Caches this insert call's `Original` shreds for erasure recovery, after
+    /// its write committed. Untrusted recovery-enabled inserts add shreds
+    /// (except to sets rebuilt in this call, which are dropped and no longer
+    /// cached). Other inserts may overwrite existing shreds (trusted), so the
+    /// sets they touched are dropped instead.
+    fn update_recovery_shred_cache(
+        &self,
+        cache: &Mutex<RecoveryShredCache>,
+        shred_insertion_tracker: &ShredInsertionTracker,
+        add_shreds: bool,
+    ) {
+        let mut cache = cache.lock().unwrap();
+        let original_shreds = shred_insertion_tracker
+            .just_inserted_shreds
+            .iter()
+            .filter(|((location, _), _)| *location == BlockLocation::Original)
+            .map(|(_, shred)| shred);
+        if add_shreds {
+            let rebuilt = &shred_insertion_tracker.rebuilt_erasure_sets;
+            for shred in original_shreds {
+                if !rebuilt.contains(&shred.erasure_set()) {
+                    cache.insert(shred);
+                }
+            }
+            for erasure_set in rebuilt {
+                cache.mark_rebuilt(*erasure_set);
+            }
+        } else {
+            // A trusted write may replace any shred of its slot.
+            let slots: HashSet<Slot> = original_shreds.map(|shred| shred.slot()).collect();
+            for slot in slots {
+                cache.remove_slot_range(slot, slot);
+            }
+        }
+        cache.prune(self.max_root());
+        solana_metrics::pipeline_metrics::RECOVERY_SHRED_CACHE_SHREDS
+            .set(cache.num_shreds() as f64);
+    }
+
+    /// Drops the recovery shred cache's entries for purged slots. Callers must
+    /// call this only after the purge's write batch committed, as
+    /// `clear_dead_slots_cache_range`.
+    pub(crate) fn clear_recovery_shred_cache_range(&self, from_slot: Slot, to_slot: Slot) {
+        if let Some(cache) = &self.recovery_shred_cache {
+            cache.lock().unwrap().remove_slot_range(from_slot, to_slot);
+        }
     }
 
     /// Collects and reports [`BlockstoreRocksDbColumnFamilyMetrics`] for the
@@ -1862,6 +1967,7 @@ impl Blockstore {
         index_working_set: &HashMap<(BlockLocation, u64), IndexMetaWorkingSetEntry>,
         prev_inserted_shreds: &HashMap<(BlockLocation, ShredId), Cow<'_, Shred>>,
         shred_recovery_ctx: &mut ShredRecoveryContext,
+        rebuilt_erasure_sets: &mut Vec<ErasureSetId>,
         metrics: &mut BlockstoreInsertionMetrics,
     ) -> (
         /* recovered_shreds */ Vec<Payload>,
@@ -1927,13 +2033,29 @@ impl Blockstore {
         let mut slots_failing_checks = HashSet::new();
         for (erasure_set, erasure_meta, index, actions) in erasure_sets_to_rebuild {
             let should_check = actions.run_fec_checks;
-            let batch = match self.rebuild_erasure_batch(
-                index,
-                erasure_set,
-                erasure_meta,
-                prev_inserted_shreds,
-                shred_recovery_ctx,
-            ) {
+            // Index into pipeline_metrics::SHRED_RECOVERY_KINDS: a set that is
+            // recovered counts as `recover` even if it is also checked.
+            let kind = usize::from(!actions.recover_missing_data_shreds);
+            let gather_start = Instant::now();
+            let (shreds, source_counts) =
+                self.gather_recovery_shreds(index, erasure_set, erasure_meta, prev_inserted_shreds);
+            for (counter, count) in solana_metrics::pipeline_metrics::SHRED_RECOVERY_SHREDS_CHILDREN
+                [kind]
+                .iter()
+                .zip(source_counts)
+            {
+                counter.inc_by(count);
+            }
+            let rebuild_start = Instant::now();
+            let rebuilt = shred_recovery_ctx.rebuild_erasure_batch_with_leaves(shreds);
+            let checks_start = Instant::now();
+            let set_children = &solana_metrics::pipeline_metrics::SHRED_RECOVERY_SET_CHILDREN[kind];
+            // gather and rebuild; a failed rebuild is still observed.
+            solana_metrics::pipeline_metrics::observe_phases(
+                &set_children[..2],
+                &[gather_start, rebuild_start, checks_start],
+            );
+            let batch = match rebuilt {
                 Ok(batch) => batch,
                 Err(err) => {
                     debug!(
@@ -1955,6 +2077,7 @@ impl Blockstore {
                     continue;
                 }
             };
+            rebuilt_erasure_sets.push(erasure_set);
             let fec_set_check = should_check.then(|| batch.check_fec_set());
             let invalid_shreds_found = ShredRecoveryContext::collect_recovered_shreds(
                 shred_recovery_ctx.check_recovered_shreds(batch),
@@ -1984,6 +2107,8 @@ impl Blockstore {
                     }
                 }
             }
+            // checks: only for rebuilt sets (a failed rebuild `continue`s above).
+            set_children[2].observe(checks_start.elapsed().as_micros() as f64);
         }
         (
             recovered_shreds,
@@ -2014,6 +2139,7 @@ impl Blockstore {
                 &shred_insertion_tracker.index_working_set,
                 &shred_insertion_tracker.just_inserted_shreds,
                 shred_recovery_context,
+                &mut shred_insertion_tracker.rebuilt_erasure_sets,
                 metrics,
             );
         for slot in slots_failing_checks {
@@ -2025,7 +2151,19 @@ impl Blockstore {
         metrics.num_recovered_data_shreds += recovered_data_shreds.len();
         metrics.num_recovered_coding_shreds += recovered_shreds.len() - recovered_data_shreds.len();
 
+        // Timed only for calls that recovered shreds.
+        let handoff_start = (!recovered_shreds.is_empty()).then(Instant::now);
+        let has_recovered_data = !recovered_data_shreds.is_empty();
         shred_recovery_context.try_retransmit_shreds(recovered_shreds);
+        let insert_start = handoff_start.map(|handoff_start| {
+            let insert_start = Instant::now();
+            solana_metrics::pipeline_metrics::SHRED_RECOVERY_CALL_CHILDREN[0].observe(
+                insert_start
+                    .saturating_duration_since(handoff_start)
+                    .as_micros() as f64,
+            );
+            insert_start
+        });
 
         for shred in recovered_data_shreds {
             let slot = shred.slot();
@@ -2053,6 +2191,10 @@ impl Blockstore {
                 }
                 Ok(()) => &mut metrics.num_recovered_inserted,
             } += 1;
+        }
+        if let Some(insert_start) = insert_start.filter(|_| has_recovered_data) {
+            solana_metrics::pipeline_metrics::SHRED_RECOVERY_CALL_CHILDREN[1]
+                .observe(insert_start.elapsed().as_micros() as f64);
         }
         start.stop();
         metrics.shred_recovery_elapsed_us += start.as_us();
@@ -2434,6 +2576,9 @@ impl Blockstore {
             &mut shred_insertion_tracker,
             metrics,
         );
+        // Only untrusted, recovery-enabled inserts (turbine/repair) feed the
+        // recovery shred cache; the others may overwrite shreds.
+        let cache_inserted_shreds = shred_recovery_context.is_some() && !is_trusted;
         if let Some(shred_recovery_context) = shred_recovery_context {
             self.handle_shred_recovery(
                 shred_recovery_context,
@@ -2507,6 +2652,16 @@ impl Blockstore {
             newly_completed_slots_with_last_index,
             update_parent_signals,
         );
+
+        // After the commit, so the cache never holds an uncommitted shred, and
+        // after the pre-write hook and the signals, so replay is not delayed.
+        if let Some(cache) = &self.recovery_shred_cache {
+            self.update_recovery_shred_cache(
+                cache,
+                &shred_insertion_tracker,
+                cache_inserted_shreds,
+            );
+        }
 
         metrics.index_meta_time_us += shred_insertion_tracker.index_meta_time_us;
 
@@ -3145,6 +3300,7 @@ impl Blockstore {
             write_batch,
             newly_completed_data_sets,
             stricter_shred_validation_from,
+            rebuilt_erasure_sets: _,
         } = shred_insertion_tracker;
 
         let index_meta_working_set_entry = self.get_index_meta_entry(
@@ -7066,3 +7222,267 @@ pub fn make_chaining_slot_entries(
 
 #[cfg(test)]
 pub mod tests;
+
+#[cfg(test)]
+mod recovery_metrics_tests {
+    use {
+        super::*,
+        crate::{genesis_utils::create_genesis_config, shred::filter::new_dummy_retransmit_sender},
+        solana_metrics::pipeline_metrics::{
+            SHRED_RECOVERY_CALL_CHILDREN, SHRED_RECOVERY_SET_CHILDREN,
+            SHRED_RECOVERY_SHREDS_CHILDREN,
+        },
+    };
+
+    fn insert_coding_shreds(
+        blockstore: &Blockstore,
+        shreds: &[Shred],
+        ctx: &mut ShredRecoveryContext,
+    ) -> BlockstoreInsertionMetrics {
+        let mut pinnable_slice = blockstore.new_pinnable_slice();
+        let mut write_batch = blockstore.get_write_batch();
+        let mut metrics = BlockstoreInsertionMetrics::default();
+        let shreds = shreds.iter().map(|shred| {
+            (
+                Cow::Borrowed(shred),
+                /*is_repaired:*/ false,
+                BlockLocation::Original,
+                /*precomputed_merkle_root:*/ None,
+            )
+        });
+        blockstore
+            .do_insert_shreds(
+                shreds,
+                false, // is_trusted
+                Some(ctx),
+                &mut pinnable_slice,
+                &mut write_batch,
+                &mut metrics,
+                None,
+            )
+            .unwrap();
+        metrics
+    }
+
+    // The recovery metrics are process-global and other tests in this binary
+    // also recover shreds, so only lower bounds on the deltas are checked.
+    #[test]
+    fn test_recovery_metrics_split_by_phase_and_source() {
+        const RECOVER: usize = 0; // index of "recover" in SHRED_RECOVERY_KINDS
+        const FROM_BLOCKSTORE: usize = 20;
+
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let mut blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        // RocksDB-source counts are asserted, even if the env var enables the cache.
+        blockstore.recovery_shred_cache = None;
+        let slot = 1;
+        let shredder = Shredder::new(slot, 0, 0, 0).unwrap();
+        let (data_shreds, coding_shreds) = shredder.entries_to_merkle_shreds_for_tests(
+            &Keypair::new(),
+            &create_ticks(100, 0, Hash::default()),
+            true, // is_last_in_slot
+            Hash::new_unique(),
+            0, // next_shred_index
+            0, // next_code_index
+            &mut ProcessShredsStats::default(),
+        );
+        // A single FEC set, so recovery starts when its 32nd shred arrives.
+        assert_eq!(data_shreds.len(), DATA_SHREDS_PER_FEC_BLOCK);
+        assert_eq!(coding_shreds.len(), DATA_SHREDS_PER_FEC_BLOCK);
+        let from_batch = coding_shreds.len() - FROM_BLOCKSTORE;
+
+        let genesis_config = create_genesis_config(2).genesis_config;
+        let root_bank = Arc::new(Bank::new_for_tests(&genesis_config));
+        let mut ctx = ShredRecoveryContext::new(new_dummy_retransmit_sender(), root_bank, 0);
+
+        let set_counts = || {
+            SHRED_RECOVERY_SET_CHILDREN[RECOVER]
+                .each_ref()
+                .map(|h| h.get_sample_count())
+        };
+        let call_counts = || {
+            SHRED_RECOVERY_CALL_CHILDREN
+                .each_ref()
+                .map(|h| h.get_sample_count())
+        };
+        let source_counts = || {
+            SHRED_RECOVERY_SHREDS_CHILDREN[RECOVER]
+                .each_ref()
+                .map(|c| c.get())
+        };
+        let (sets_before, calls_before, sources_before) =
+            (set_counts(), call_counts(), source_counts());
+
+        // Below the recovery threshold: stored, nothing rebuilt.
+        let metrics =
+            insert_coding_shreds(&blockstore, &coding_shreds[..FROM_BLOCKSTORE], &mut ctx);
+        assert_eq!(metrics.num_recovered_data_shreds, 0);
+        // Crosses the threshold: the first FROM_BLOCKSTORE coding shreds are read
+        // back from RocksDB, the rest come from this batch.
+        let metrics =
+            insert_coding_shreds(&blockstore, &coding_shreds[FROM_BLOCKSTORE..], &mut ctx);
+        assert_eq!(metrics.num_recovered_data_shreds, data_shreds.len());
+        for shred in &data_shreds {
+            assert_eq!(
+                blockstore
+                    .get_data_shred(slot, u64::from(shred.index()))
+                    .unwrap()
+                    .unwrap(),
+                shred.payload().as_ref(),
+            );
+        }
+
+        let (sets_after, calls_after, sources_after) =
+            (set_counts(), call_counts(), source_counts());
+        for (before, after) in sets_before.iter().zip(&sets_after) {
+            assert!(after - before >= 1, "{sets_before:?} -> {sets_after:?}");
+        }
+        for (before, after) in calls_before.iter().zip(&calls_after) {
+            assert!(after - before >= 1, "{calls_before:?} -> {calls_after:?}");
+        }
+        let [batch_before, blockstore_before, _] = sources_before;
+        let [batch_after, blockstore_after, _] = sources_after;
+        assert!(batch_after - batch_before >= from_batch as u64);
+        assert!(blockstore_after - blockstore_before >= FROM_BLOCKSTORE as u64);
+    }
+
+    #[test]
+    fn test_recovery_source_indices() {
+        let sources = solana_metrics::pipeline_metrics::SHRED_RECOVERY_SOURCES;
+        assert_eq!(sources[RECOVERY_SOURCE_BATCH], "batch");
+        assert_eq!(sources[RECOVERY_SOURCE_BLOCKSTORE], "blockstore");
+        assert_eq!(sources[RECOVERY_SOURCE_MEMORY], "memory");
+    }
+
+    /// One full FEC set (32 data, 32 coding shreds) of `slot`, signed by a
+    /// fresh leader key: each call gives a different version of the slot.
+    fn make_fec_set(slot: Slot) -> (Vec<Shred>, Vec<Shred>) {
+        let (data, code) = Shredder::new(slot, slot - 1, 0, 0)
+            .unwrap()
+            .entries_to_merkle_shreds_for_tests(
+                &Keypair::new(),
+                &create_ticks(100, 0, Hash::new_unique()),
+                true, // is_last_in_slot
+                Hash::new_unique(),
+                0, // next_shred_index
+                0, // next_code_index
+                &mut ProcessShredsStats::default(),
+            );
+        assert_eq!(data.len(), DATA_SHREDS_PER_FEC_BLOCK);
+        assert_eq!(code.len(), DATA_SHREDS_PER_FEC_BLOCK);
+        (data, code)
+    }
+
+    fn open_with_shred_cache(path: &Path) -> Blockstore {
+        let mut blockstore = Blockstore::open(path).unwrap();
+        blockstore.recovery_shred_cache = Some(Mutex::new(RecoveryShredCache::default()));
+        blockstore
+    }
+
+    fn num_cached_shreds(blockstore: &Blockstore) -> usize {
+        let cache = blockstore.recovery_shred_cache.as_ref().unwrap();
+        cache.lock().unwrap().num_shreds()
+    }
+
+    fn new_recovery_ctx() -> ShredRecoveryContext {
+        let genesis_config = create_genesis_config(2).genesis_config;
+        let root_bank = Arc::new(Bank::new_for_tests(&genesis_config));
+        ShredRecoveryContext::new(new_dummy_retransmit_sender(), root_bank, 0)
+    }
+
+    fn assert_data_shreds_stored(blockstore: &Blockstore, data_shreds: &[Shred]) {
+        for shred in data_shreds {
+            assert_eq!(
+                blockstore
+                    .get_data_shred(shred.slot(), u64::from(shred.index()))
+                    .unwrap()
+                    .unwrap(),
+                shred.payload().as_ref(),
+            );
+        }
+    }
+
+    #[test]
+    fn test_recovery_from_shred_cache() {
+        const RECOVER: usize = 0; // index of "recover" in SHRED_RECOVERY_KINDS
+        const CACHED: usize = 20;
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = open_with_shred_cache(ledger_path.path());
+        let mut ctx = new_recovery_ctx();
+        let (data_shreds, coding_shreds) = make_fec_set(1);
+        let memory = &SHRED_RECOVERY_SHREDS_CHILDREN[RECOVER][RECOVERY_SOURCE_MEMORY];
+        let memory_before = memory.get();
+
+        let metrics = insert_coding_shreds(&blockstore, &coding_shreds[..CACHED], &mut ctx);
+        assert_eq!(metrics.num_recovered_data_shreds, 0);
+        assert_eq!(num_cached_shreds(&blockstore), CACHED);
+
+        let metrics = insert_coding_shreds(&blockstore, &coding_shreds[CACHED..], &mut ctx);
+        assert_eq!(metrics.num_recovered_data_shreds, data_shreds.len());
+        assert_data_shreds_stored(&blockstore, &data_shreds);
+        assert!(memory.get() - memory_before >= CACHED as u64);
+        // The rebuilt set is dropped and later shreds of it are not cached.
+        assert_eq!(num_cached_shreds(&blockstore), 0);
+        let mut more_coding = make_fec_set(1).1;
+        more_coding.truncate(1);
+        insert_coding_shreds(&blockstore, &more_coding, &mut ctx);
+        assert_eq!(num_cached_shreds(&blockstore), 0);
+    }
+
+    #[test]
+    fn test_shred_cache_cleared_slot_new_version() {
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = open_with_shred_cache(ledger_path.path());
+        let mut ctx = new_recovery_ctx();
+        let slot = 1;
+        let (data_a, coding_a) = make_fec_set(slot);
+        let mut shreds_a = vec![data_a[0].clone()];
+        shreds_a.extend_from_slice(&coding_a[..20]);
+        insert_coding_shreds(&blockstore, &shreds_a, &mut ctx);
+        assert_eq!(num_cached_shreds(&blockstore), shreds_a.len());
+
+        blockstore.clear_unconfirmed_slot(slot);
+        assert_eq!(num_cached_shreds(&blockstore), 0);
+
+        // Another version of the slot recovers from its own shreds only.
+        let (data_b, coding_b) = make_fec_set(slot);
+        insert_coding_shreds(&blockstore, &coding_b[12..], &mut ctx);
+        let metrics = insert_coding_shreds(&blockstore, &coding_b[..12], &mut ctx);
+        assert_eq!(metrics.num_recovered_data_shreds, data_b.len());
+        assert_data_shreds_stored(&blockstore, &data_b);
+    }
+
+    #[test]
+    fn test_shred_cache_pruned_at_root() {
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = open_with_shred_cache(ledger_path.path());
+        let mut ctx = new_recovery_ctx();
+        insert_coding_shreds(&blockstore, &make_fec_set(3).1[..20], &mut ctx);
+        assert_eq!(num_cached_shreds(&blockstore), 20);
+        blockstore.set_roots(std::iter::once(&3)).unwrap();
+        insert_coding_shreds(&blockstore, &make_fec_set(4).1[..10], &mut ctx);
+        assert_eq!(num_cached_shreds(&blockstore), 10);
+    }
+
+    #[test]
+    fn test_shred_cache_dropped_on_purge_and_trusted_insert() {
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = open_with_shred_cache(ledger_path.path());
+        let mut ctx = new_recovery_ctx();
+        let (_, coding_shreds) = make_fec_set(1);
+
+        insert_coding_shreds(&blockstore, &coding_shreds[..20], &mut ctx);
+        assert_eq!(num_cached_shreds(&blockstore), 20);
+        blockstore.purge_slots(1, 1, PurgeType::Exact).unwrap();
+        assert_eq!(num_cached_shreds(&blockstore), 0);
+
+        let (data_shreds, coding_shreds) = make_fec_set(2);
+        insert_coding_shreds(&blockstore, &coding_shreds[..20], &mut ctx);
+        assert_eq!(num_cached_shreds(&blockstore), 20);
+        // A trusted insert into the set (which may overwrite) drops it.
+        blockstore
+            .insert_shreds([data_shreds[0].clone()], true)
+            .unwrap();
+        assert_eq!(num_cached_shreds(&blockstore), 0);
+    }
+}

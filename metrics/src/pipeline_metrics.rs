@@ -1250,6 +1250,114 @@ pub static REPLAY_BANK_COMPLETE_DURATION_US: LazyLock<HistogramVec> = LazyLock::
     )
 });
 
+/// `phase` label values of `SHRED_RECOVERY_DURATION_US` observed once per
+/// rebuilt erasure set, in the index order of `SHRED_RECOVERY_SET_CHILDREN`.
+pub const SHRED_RECOVERY_SET_PHASES: [&str; 3] = ["gather", "rebuild", "checks"];
+
+/// `kind` label values for rebuilt erasure sets, in the index order of
+/// `SHRED_RECOVERY_SET_CHILDREN` and `SHRED_RECOVERY_SHREDS_CHILDREN`.
+pub const SHRED_RECOVERY_KINDS: [&str; 2] = ["recover", "check_only"];
+
+/// `phase` label values of `SHRED_RECOVERY_DURATION_US` observed once per
+/// insert call (`kind="call"`), in the index order of
+/// `SHRED_RECOVERY_CALL_CHILDREN`.
+pub const SHRED_RECOVERY_CALL_PHASES: [&str; 2] = ["retransmit_handoff", "insert_recovered"];
+
+/// `source` label values of `SHRED_RECOVERY_SHREDS_TOTAL`, in the index order
+/// of the inner arrays of `SHRED_RECOVERY_SHREDS_CHILDREN`.
+pub const SHRED_RECOVERY_SOURCES: [&str; 3] = ["batch", "blockstore", "memory"];
+
+/// Erasure recovery in `Blockstore` insert, under the blockstore insert lock
+/// (added 2026-12-24 to split the ~170µs a recovered data set spends there).
+/// Per rebuilt erasure set, labeled `kind`:
+/// - `recover`: the set was missing data shreds (it may also be checked
+///   against SIMD-0504; `recover` wins);
+/// - `check_only`: all data shreds were present; rebuilt only for the
+///   SIMD-0504 check (re-encodes the coding shreds);
+///
+/// and `phase`:
+/// - `gather`: collecting the set's shreds: from this insert batch (clone), the
+///   recovery shred cache (`AGAVE_RECOVERY_SHRED_CACHE=1`) or read from RocksDB
+///   and deserialized (see `SHRED_RECOVERY_SHREDS_TOTAL`);
+/// - `rebuild`: filtering + Reed-Solomon reconstruct/encode + Merkle tree and
+///   proofs (cached shreds bring their Merkle leaf, so they are not hashed
+///   again). A failed rebuild is still observed in `gather` and `rebuild`;
+/// - `checks`: SIMD-0504 checks and checking/collecting recovered shreds; not
+///   observed when the rebuild failed.
+///
+/// Per insert call that recovered shreds, labeled `kind="call"`:
+/// - `retransmit_handoff`: handing recovered shreds to retransmit;
+/// - `insert_recovered`: inserting recovered data shreds (only calls that
+///   recovered data shreds).
+pub static SHRED_RECOVERY_DURATION_US: LazyLock<HistogramVec> = LazyLock::new(|| {
+    register_histogram_vec(
+        "agave_shred_recovery_duration_us",
+        "Phases of erasure recovery in blockstore insert, in microseconds",
+        &["phase", "kind"],
+    )
+});
+
+/// `SHRED_RECOVERY_DURATION_US` per-set children resolved once, indexed as
+/// `[kind][phase]` (see `SHRED_RECOVERY_KINDS`, `SHRED_RECOVERY_SET_PHASES`).
+pub static SHRED_RECOVERY_SET_CHILDREN: LazyLock<
+    [[Histogram; SHRED_RECOVERY_SET_PHASES.len()]; SHRED_RECOVERY_KINDS.len()],
+> = LazyLock::new(|| {
+    SHRED_RECOVERY_KINDS.map(|kind| {
+        SHRED_RECOVERY_SET_PHASES
+            .map(|phase| SHRED_RECOVERY_DURATION_US.with_label_values(&[phase, kind]))
+    })
+});
+
+/// `SHRED_RECOVERY_DURATION_US` per-call children (`kind="call"`) resolved
+/// once, indexed as `SHRED_RECOVERY_CALL_PHASES`.
+pub static SHRED_RECOVERY_CALL_CHILDREN: LazyLock<[Histogram; SHRED_RECOVERY_CALL_PHASES.len()]> =
+    LazyLock::new(|| {
+        SHRED_RECOVERY_CALL_PHASES
+            .map(|phase| SHRED_RECOVERY_DURATION_US.with_label_values(&[phase, "call"]))
+    });
+
+/// Shreds gathered for rebuilt erasure sets, labeled `kind` (as
+/// `SHRED_RECOVERY_DURATION_US`) and `source`: `batch` (received in the same
+/// insert call, cloned), `blockstore` (read from RocksDB and deserialized) or
+/// `memory` (from the recovery shred cache, `AGAVE_RECOVERY_SHRED_CACHE=1`,
+/// with its Merkle leaf).
+pub static SHRED_RECOVERY_SHREDS_TOTAL: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
+    crate::prometheus_metrics::register_int_counter_vec(
+        "agave_shred_recovery_shreds_total",
+        "Shreds gathered for erasure recovery, by where they were read from",
+        &["source", "kind"],
+    )
+});
+
+/// `SHRED_RECOVERY_SHREDS_TOTAL` children resolved once, indexed as
+/// `[kind][source]` (see `SHRED_RECOVERY_KINDS`, `SHRED_RECOVERY_SOURCES`).
+pub static SHRED_RECOVERY_SHREDS_CHILDREN: LazyLock<
+    [[IntCounter; SHRED_RECOVERY_SOURCES.len()]; SHRED_RECOVERY_KINDS.len()],
+> = LazyLock::new(|| {
+    SHRED_RECOVERY_KINDS.map(|kind| {
+        SHRED_RECOVERY_SOURCES
+            .map(|source| SHRED_RECOVERY_SHREDS_TOTAL.with_label_values(&[source, kind]))
+    })
+});
+
+/// 1 when the blockstore's recovery shred cache (`AGAVE_RECOVERY_SHRED_CACHE=1`)
+/// was enabled at startup, else 0. Set when a blockstore is opened.
+pub static RECOVERY_SHRED_CACHE_ENABLED: LazyLock<prometheus::Gauge> = LazyLock::new(|| {
+    crate::prometheus_metrics::register_gauge(
+        "agave_recovery_shred_cache_enabled",
+        "Whether the blockstore keeps recent shreds in memory for erasure recovery",
+    )
+});
+
+/// Shreds held by the recovery shred cache, set after each insert call that
+/// updated it (bounded to 512 erasure sets).
+pub static RECOVERY_SHRED_CACHE_SHREDS: LazyLock<prometheus::Gauge> = LazyLock::new(|| {
+    crate::prometheus_metrics::register_gauge(
+        "agave_recovery_shred_cache_shreds",
+        "Shreds held in memory by the blockstore for erasure recovery",
+    )
+});
+
 /// Erasure-recovered data shreds, and what became of the turbine copy of each,
 /// counted in `window_service` (added 2026-12-10 to tell late data shreds from
 /// lost ones). Labeled by `event`:
@@ -1639,6 +1747,8 @@ mod tests {
         REPLAY_DEFERRED_FINISH_US.observe(0.0);
         REPLAY_DEFERRED_FINISH_WAIT_US.observe(0.0);
         REPLAY_PREFETCH_ACCOUNTS_TOTAL.with_label_values(&["hit"]);
+        RECOVERY_SHRED_CACHE_ENABLED.get();
+        RECOVERY_SHRED_CACHE_SHREDS.get();
         RECOVERED_DATA_SHREDS_TOTAL.with_label_values(&["arrived_later"]);
         RECOVERED_DATA_SHRED_LATE_US.observe(0.0);
         WINDOW_SHREDS_RECEIVED_TOTAL.with_label_values(&["turbine", "data"]);
@@ -1671,6 +1781,42 @@ mod tests {
         }
         for phase in REPLAY_BANK_COMPLETE_PHASES.iter().chain(&["total"]) {
             REPLAY_BANK_COMPLETE_DURATION_US.with_label_values(&[phase]);
+        }
+        for (kind, (phases, sources)) in SHRED_RECOVERY_KINDS.iter().zip(
+            SHRED_RECOVERY_SET_CHILDREN
+                .iter()
+                .zip(SHRED_RECOVERY_SHREDS_CHILDREN.iter()),
+        ) {
+            for (phase, child) in SHRED_RECOVERY_SET_PHASES.iter().zip(phases.iter()) {
+                child.observe(0.0);
+                assert_eq!(
+                    SHRED_RECOVERY_DURATION_US
+                        .with_label_values(&[phase, kind])
+                        .get_sample_count(),
+                    child.get_sample_count()
+                );
+            }
+            for (source, child) in SHRED_RECOVERY_SOURCES.iter().zip(sources.iter()) {
+                child.inc_by(0);
+                assert_eq!(
+                    SHRED_RECOVERY_SHREDS_TOTAL
+                        .with_label_values(&[source, kind])
+                        .get(),
+                    child.get()
+                );
+            }
+        }
+        for (phase, child) in SHRED_RECOVERY_CALL_PHASES
+            .iter()
+            .zip(SHRED_RECOVERY_CALL_CHILDREN.iter())
+        {
+            child.observe(0.0);
+            assert_eq!(
+                SHRED_RECOVERY_DURATION_US
+                    .with_label_values(&[phase, "call"])
+                    .get_sample_count(),
+                child.get_sample_count()
+            );
         }
 
         // Resolves all queue x path x part children of the replay task histogram.
