@@ -4,25 +4,51 @@ use {
     crate::repair::{
         repair_service::OutstandingShredRepairs, serve_repair::PendingRepairPingRingBuffer,
     },
-    crossbeam_channel::{RecvError, TryRecvError},
+    crossbeam_channel::{Receiver, RecvError, TryRecvError, TrySendError},
     solana_gossip::cluster_info::ClusterInfo,
     solana_ledger::shred::{
-        self,
+        self, ShredType,
         filter::{ShredFilterContext, TurbineMode},
     },
     solana_perf::packet::{BytesPacket, PacketBatch, PacketFlags},
     solana_runtime::bank_forks::{BankForks, SharableBanks},
     solana_streamer::{
         evicting_sender::EvictingSender,
-        streamer::{self, ChannelSend, PacketBatchReceiver, StreamerReceiveStats},
+        streamer::{self, ChannelSend, StreamerReceiveStats},
     },
     std::{
         net::UdpSocket,
         sync::{Arc, RwLock, atomic::AtomicBool},
         thread::{self, Builder, JoinHandle},
-        time::Duration,
+        time::{Duration, Instant},
     },
 };
+
+/// The UDP receiver -> packet modifier channel, with each batch stamped when
+/// the receiver handed it over (for
+/// `agave_shred_stage_duration_us{stage="fetch_channel_wait"}`). Same bounded,
+/// evicting semantics as a plain `EvictingSender<PacketBatch>`.
+#[derive(Clone)]
+struct StampedSender(EvictingSender<(Instant, PacketBatch)>);
+
+impl ChannelSend<PacketBatch> for StampedSender {
+    fn try_send(&self, batch: PacketBatch) -> Result<(), TrySendError<PacketBatch>> {
+        self.0
+            .try_send((Instant::now(), batch))
+            .map_err(|err| match err {
+                TrySendError::Full((_, batch)) => TrySendError::Full(batch),
+                TrySendError::Disconnected((_, batch)) => TrySendError::Disconnected(batch),
+            })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
 
 pub(crate) struct ShredFetchStage {
     thread_hdls: Vec<JoinHandle<()>>,
@@ -55,7 +81,7 @@ enum ShredIngress {
 impl ShredFetchStage {
     // updates packets received on a channel and sends them on another channel
     fn modify_packets(
-        recvr: PacketBatchReceiver,
+        recvr: Receiver<(Instant, PacketBatch)>,
         recvr_stats: Option<Arc<StreamerReceiveStats>>,
         sendr: EvictingSender<PacketBatch>,
         sharable_banks: &SharableBanks,
@@ -76,6 +102,10 @@ impl ShredFetchStage {
         );
 
         let mut pending_pings = PendingRepairPingRingBuffer::new();
+        let fetch_channel_wait = matches!(ingress, ShredIngress::Turbine).then(|| {
+            solana_metrics::pipeline_metrics::SHRED_STAGE_DURATION_US
+                .with_label_values(&["fetch_channel_wait"])
+        });
 
         loop {
             // Pings are lower priority than shreds, so answer one per iteration.
@@ -87,18 +117,21 @@ impl ShredFetchStage {
                 );
             }
 
-            let mut packet_batch = if pending_pings.is_empty() {
+            let (received_at, mut packet_batch) = if pending_pings.is_empty() {
                 match recvr.recv() {
-                    Ok(packet_batch) => packet_batch,
+                    Ok(stamped_batch) => stamped_batch,
                     Err(RecvError) => break,
                 }
             } else {
                 match recvr.try_recv() {
-                    Ok(packet_batch) => packet_batch,
+                    Ok(stamped_batch) => stamped_batch,
                     Err(TryRecvError::Empty) => continue,
                     Err(TryRecvError::Disconnected) => break,
                 }
             };
+            if let Some(fetch_channel_wait) = &fetch_channel_wait {
+                fetch_channel_wait.observe(received_at.elapsed().as_micros() as f64);
+            }
             shred_filter_ctx.maybe_update(sharable_banks.root());
             shred_filter_ctx.stats.shred_count += packet_batch.len();
 
@@ -140,7 +173,12 @@ impl ShredFetchStage {
                             solana_metrics::pipeline_latency::DESHRED_LATENCY
                                 .mark_started(slot, fec_set_index);
                             solana_metrics::pipeline_latency::TX_PIPELINE_LATENCY
-                                .mark_data_set_started(slot, fec_set_index);
+                                .mark_shred_fetched(
+                                    slot,
+                                    fec_set_index,
+                                    shred::wire::get_shred_type(shred_bytes)
+                                        .is_ok_and(|shred_type| shred_type == ShredType::Data),
+                                );
                         }
                         if shred::wire::get_flags(shred_bytes)
                             .is_ok_and(|f| f.contains(shred::ShredFlags::LAST_SHRED_IN_SLOT))
@@ -196,6 +234,7 @@ impl ShredFetchStage {
             ShredIngress::Repair(_) => REPAIR_FETCH_CHANNEL_SIZE,
         };
         let (packet_sender, packet_receiver) = EvictingSender::new_bounded(channel_size);
+        let packet_sender = StampedSender(packet_sender);
         let receiver_stats = Arc::new(StreamerReceiveStats::new(receiver_name));
         let streamers = sockets
             .into_iter()
@@ -309,4 +348,44 @@ fn verify_repair_nonce(
     outstanding_repair_requests
         .register_response(nonce, shred, now, |_| ())
         .is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        bytes::Bytes,
+        solana_perf::packet::{BytesPacketBatch, Meta},
+    };
+
+    fn batch_of(num_packets: usize) -> PacketBatch {
+        let mut batch = BytesPacketBatch::with_capacity(num_packets);
+        for _ in 0..num_packets {
+            batch.push(BytesPacket::new(Bytes::default(), Meta::default()));
+        }
+        PacketBatch::from(batch)
+    }
+
+    #[test]
+    fn test_stamped_sender_carries_send_instant_and_evicts_oldest() {
+        let (sender, receiver) = EvictingSender::new_bounded(2);
+        let sender = StampedSender(sender);
+        let before = Instant::now();
+        sender.try_send(batch_of(1)).unwrap();
+        sender.try_send(batch_of(2)).unwrap();
+        assert_eq!(sender.len(), 2);
+        assert!(!sender.is_empty());
+        // Full: the oldest batch (1 packet) is evicted and returned as Full.
+        match sender.try_send(batch_of(3)) {
+            Err(TrySendError::Full(evicted)) => assert_eq!(evicted.len(), 1),
+            other => panic!("expected the oldest batch back, got {other:?}"),
+        }
+        let (stamp, batch) = receiver.try_recv().unwrap();
+        assert!(stamp >= before);
+        assert_eq!(batch.len(), 2);
+        let (later_stamp, batch) = receiver.try_recv().unwrap();
+        assert!(later_stamp >= stamp);
+        assert_eq!(batch.len(), 3);
+        assert!(sender.is_empty());
+    }
 }

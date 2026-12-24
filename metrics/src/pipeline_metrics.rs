@@ -10,8 +10,19 @@ use {
         register_gauge_vec, register_histogram, register_histogram_vec, register_int_counter,
     },
     prometheus::{GaugeVec, Histogram, HistogramVec, IntCounter},
-    std::sync::LazyLock,
+    std::{sync::LazyLock, time::Instant},
 };
+
+/// Observes `marks[i + 1] - marks[i]` (saturating at 0) into `children[i]`,
+/// for consecutive phase boundaries taken with `Instant::now()`. Expects one
+/// more mark than children (debug-asserted); in release builds extra marks or
+/// children are ignored (`zip`).
+pub fn observe_phases(children: &[Histogram], marks: &[Instant]) {
+    debug_assert_eq!(children.len() + 1, marks.len());
+    for (child, pair) in children.iter().zip(marks.windows(2)) {
+        child.observe(pair[1].saturating_duration_since(pair[0]).as_micros() as f64);
+    }
+}
 
 /// Busy-duration of each shred-path operation, labeled by `stage`:
 /// `receive`, `deserialize`, `dedup`, `filter`, `sign`, `retransmit`,
@@ -19,7 +30,10 @@ use {
 /// `recv_timeout` waiting for the sigverify->window-service channel, plus
 /// draining whatever had queued -- mostly reflects genuine idle wait unless
 /// the channel has backlog, in which case pair it with
-/// `VERIFIED_SHREDS_QUEUE_LENGTH`).
+/// `VERIFIED_SHREDS_QUEUE_LENGTH`), `fetch_channel_wait` (per batch, turbine
+/// shred sockets only: from the receiver thread handing the batch to the
+/// channel, right after `recv_from` returned, to `solTvuPktMod` dequeuing it;
+/// part of the time before the fetch-stage stamp that starts `tx_pipeline`).
 pub static SHRED_STAGE_DURATION_US: LazyLock<HistogramVec> = LazyLock::new(|| {
     register_histogram_vec(
         "agave_shred_stage_duration_us",
@@ -37,6 +51,25 @@ pub static SHRED_FETCH_QUEUE_LENGTH: LazyLock<GaugeVec> = LazyLock::new(|| {
         &["channel"],
     )
 });
+
+/// Receive calls (`recv_from`) on the turbine shred sockets, labeled by
+/// `packets`, the number of packets the call returned: `1`, `2_4`, `5_16`,
+/// `17_63` or `64` (a full batch). Counted only when the receiver has no
+/// coalesce window (`--shred-fetch-coalesce-us 0`): then a call returns, after
+/// the poll wakeup, the packets already queued in the socket plus any that
+/// arrive while it reads, so large values mean packets waited in the kernel
+/// before this node read them. With a coalesce window the count would measure
+/// the window instead, so nothing is counted.
+pub static SHRED_RECEIVE_CALLS_TOTAL: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
+    crate::prometheus_metrics::register_int_counter_vec(
+        "agave_shred_receive_calls_total",
+        "Turbine shred receive calls by packets returned (no coalesce window only)",
+        &["packets"],
+    )
+});
+
+/// `packets` label values of `SHRED_RECEIVE_CALLS_TOTAL`, smallest first.
+pub const SHRED_RECEIVE_CALL_SIZES: [&str; 5] = ["1", "2_4", "5_16", "17_63", "64"];
 
 pub static SHRED_PACKETS_DROPPED_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
     register_int_counter(
@@ -1063,6 +1096,160 @@ pub static DATA_SET_COMPLETIONS_TOTAL: LazyLock<prometheus::IntCounterVec> = Laz
     )
 });
 
+/// `phase` label values of `DATA_SET_READY_SPLIT_DURATION_US`, in time order.
+pub const DATA_SET_READY_SPLIT_PHASES: [&str; 10] = [
+    "first_fetch_to_last_fetch",
+    "last_fetch_to_completing_recv",
+    "deserialize",
+    "pre_insert",
+    "insert_lock_wait",
+    "insert_shreds",
+    "recovery",
+    "insert_other",
+    "hook_wait",
+    "decode_send",
+];
+
+/// Finer split of each data set's `fetch_to_data_set_ready` span (one
+/// observation per data set, same population as
+/// `DATA_SET_COMPLETION_DURATION_US`), labeled by `phase` and `origin` (as
+/// there). For a data set the ten phases are consecutive and sum to its span
+/// (up to microsecond truncation; `insert_other` saturates at 0):
+/// - `first_fetch_to_last_fetch` / `last_fetch_to_completing_recv`: split
+///   `first_fetch_to_completing_recv` at "last fetch", the latest fetch-stage
+///   stamp, among the FEC sets the data set spans, of a data shred (turbine
+///   and repair origin: the completing shred is the data set's last data
+///   shred) or of any shred (recovered origin: a coding shred can complete
+///   the recovery), capped at the completing batch's dequeue. The second
+///   phase is the completing shred's sigverify transit (fetch filter ->
+///   sigverify -> `window_service` dequeue) as a LOWER bound: a shred of the
+///   same FEC sets fetched while the completing shred was in transit moves
+///   "last fetch" later. The stamps are read after the insert call, and a
+///   recovered data set's FEC set usually keeps receiving coding shreds after
+///   the completing batch, so for `origin="recovered"` "last fetch" is mostly
+///   capped at the dequeue and this phase reads about 0: use the
+///   `turbine` value as the transit estimate (transit does not depend on
+///   origin). Out-of-order stamps (e.g. a tracker entry re-created after
+///   pruning) give 0, never a negative value;
+/// - `deserialize`: dequeue -> the batch drained and deserialized (parallel,
+///   with the Merkle roots);
+/// - `pre_insert`: per-shred origin bookkeeping before the blockstore insert;
+/// - `insert_lock_wait`, `insert_shreds`, `recovery`: the insert call's
+///   `BlockstoreInsertionMetrics` lock wait, insertion and erasure recovery
+///   (recovery includes inserting the recovered shreds and handing them to
+///   retransmit), all finished before the pre-write hook. Per insert call:
+///   every data set the call completed gets the same values;
+/// - `insert_other`: the rest of the insert call up to the pre-write hook
+///   (chaining, slot meta and write-batch preparation), saturating at 0;
+/// - `hook_wait`: hook start -> this data set's decode start (caching the
+///   call's accepted shreds and decoding/sending earlier data sets the same
+///   call completed);
+/// - `decode_send`: assembling and decoding this data set, up to the ready
+///   stamp taken just before the send to ReplayStage.
+///
+/// The smallest bucket is 10us and most phases other than the two fetch ones
+/// are small, so compare means (`_sum`/`_count`), not quantiles.
+pub static DATA_SET_READY_SPLIT_DURATION_US: LazyLock<HistogramVec> = LazyLock::new(|| {
+    register_histogram_vec(
+        "agave_data_set_ready_split_duration_us",
+        "Per data set split of fetch_to_data_set_ready into consecutive phases, in microseconds",
+        &["phase", "origin"],
+    )
+});
+
+/// Splits each transaction's `data_set_ready_to_replay_pickup` segment
+/// (`TX_PIPELINE_SEGMENT_DURATION_US` for `family="whole"`,
+/// `EARLY_TX_PIPELINE_SEGMENT_DURATION_US` for `family="early"`) at the moment
+/// ReplayStage created its slot's bank, labeled by `phase`:
+/// - `bank_wait`: ready -> bank created, when the bank was created after the
+///   data set (or chunk) was ready, else 0. Mostly the first data sets of a
+///   slot waiting for the parent bank to freeze;
+/// - `loop`: the rest, to `confirm_slot` picking the data set up (the replay
+///   loop finishing other work, e.g. completing or freezing another bank,
+///   fork choice, or the wait).
+///
+/// The two sum to the segment. Observed only when the bank's creation was
+/// stamped (`ReplayStage::new_bank_from_parent_with_notify`), so `_count` can
+/// be below the segment's. Compare means.
+pub static TX_PIPELINE_PICKUP_SPLIT_DURATION_US: LazyLock<HistogramVec> = LazyLock::new(|| {
+    register_histogram_vec(
+        "agave_tx_pipeline_pickup_split_duration_us",
+        "Split of the per-transaction replay pickup segment at bank creation, in microseconds",
+        &["phase", "family"],
+    )
+});
+
+/// `phase` label values of `REPLAY_LOOP_PHASE_DURATION_US`, in loop order.
+pub const REPLAY_LOOP_PHASES: [&str; 6] = [
+    "commands",
+    "generate_new_bank_forks",
+    "absorb",
+    "process_active_banks",
+    "consensus",
+    "wait",
+];
+
+/// Wall time of each phase of one ReplayStage main-loop iteration, labeled by
+/// `phase` (consecutive; they sum to the iteration):
+/// - `commands`: loop top -> before `generate_new_bank_forks` (bank forks
+///   commands, update-parent interrupts);
+/// - `generate_new_bank_forks`: discovering and creating child banks;
+/// - `absorb`: draining the live-replay channel and pruning it at the root;
+/// - `process_active_banks`: replaying the active banks (`confirm_slot`) and
+///   completing/freezing finished ones (see `REPLAY_BANK_COMPLETE_DURATION_US`);
+/// - `consensus`: everything after that up to the wait (VAT check, tower or
+///   Alpenglow handling, fork choice, voting, reset, leader start);
+/// - `wait`: the `select!` on the ledger signal, live-replay, bank-forks
+///   command and set-root channels (100ms timeout), including the work its arm
+///   does (pushing the received live-replay message, running a bank-forks
+///   command); skipped (about 0) right after a bank completed.
+///
+/// A data set that becomes ready during an iteration is absorbed at the next
+/// iteration's `absorb` (or right away if the loop is in `wait`). Compare
+/// means.
+pub static REPLAY_LOOP_PHASE_DURATION_US: LazyLock<HistogramVec> = LazyLock::new(|| {
+    register_histogram_vec(
+        "agave_replay_loop_phase_duration_us",
+        "Wall time of the phases of one ReplayStage loop iteration, in microseconds",
+        &["phase"],
+    )
+});
+
+/// `phase` label values of `REPLAY_BANK_COMPLETE_DURATION_US` that are
+/// consecutive (`total` is their sum and is not listed).
+pub const REPLAY_BANK_COMPLETE_PHASES: [&str; 5] = [
+    "scheduler_wait",
+    "verification_wait",
+    "block_id",
+    "freeze",
+    "post_freeze",
+];
+
+/// Per bank whose replay completed successfully, on the replay thread
+/// (`ReplayStage::process_replay_results`), labeled by `phase`:
+/// - `scheduler_wait`: waiting for the unified scheduler to finish the
+///   block's transactions (`wait_for_completed_scheduler`);
+/// - `verification_wait`: waiting for the block's PoH/signature verification
+///   results, plus the replay-vote `BankComplete` send;
+/// - `block_id`: reading the block id from the blockstore
+///   (`get_block_id_after_write`, which sleeps in 200us steps, up to 50ms,
+///   until the insert call that completed the slot has written it);
+/// - `freeze`: `Bank::freeze` / `freeze_and_verify_bank_hash` (hashing);
+/// - `post_freeze`: the rest of the completion (sends, fork choice update,
+///   cluster agreement checks, notifications);
+/// - `total`: the sum of the above.
+///
+/// Banks whose completion fails (dead slot, bank-hash mismatch) are not
+/// observed. While this runs, ReplayStage picks up no data set, including the
+/// next slot's.
+pub static REPLAY_BANK_COMPLETE_DURATION_US: LazyLock<HistogramVec> = LazyLock::new(|| {
+    register_histogram_vec(
+        "agave_replay_bank_complete_duration_us",
+        "Phases of completing a replayed bank on the replay thread, in microseconds",
+        &["phase"],
+    )
+});
+
 /// Erasure-recovered data shreds, and what became of the turbine copy of each,
 /// counted in `window_service` (added 2026-12-10 to tell late data shreds from
 /// lost ones). Labeled by `event`:
@@ -1470,6 +1657,21 @@ mod tests {
         for child in REPLAY_SPIN_US_CHILDREN.iter() {
             child.inc_by(0);
         }
+        for size in SHRED_RECEIVE_CALL_SIZES {
+            SHRED_RECEIVE_CALLS_TOTAL.with_label_values(&[size]);
+        }
+        for phase in DATA_SET_READY_SPLIT_PHASES {
+            DATA_SET_READY_SPLIT_DURATION_US.with_label_values(&[phase, "turbine"]);
+        }
+        for phase in ["bank_wait", "loop"] {
+            TX_PIPELINE_PICKUP_SPLIT_DURATION_US.with_label_values(&[phase, "whole"]);
+        }
+        for phase in REPLAY_LOOP_PHASES {
+            REPLAY_LOOP_PHASE_DURATION_US.with_label_values(&[phase]);
+        }
+        for phase in REPLAY_BANK_COMPLETE_PHASES.iter().chain(&["total"]) {
+            REPLAY_BANK_COMPLETE_DURATION_US.with_label_values(&[phase]);
+        }
 
         // Resolves all queue x path x part children of the replay task histogram.
         for (queue, by_path) in REPLAY_TASK_QUEUES
@@ -1488,5 +1690,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_observe_phases() {
+        use std::time::Duration;
+        let histograms = crate::prometheus_metrics::register_histogram_vec(
+            "agave_test_observe_phases_us",
+            "test",
+            &["phase"],
+        );
+        let children = ["a", "b"].map(|phase| histograms.with_label_values(&[phase]));
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_micros(300);
+        let t2 = t1 + Duration::from_micros(50);
+        observe_phases(&children, &[t0, t1, t2]);
+        assert_eq!(children[0].get_sample_sum(), 300.0);
+        assert_eq!(children[1].get_sample_sum(), 50.0);
+        // Out of order: saturates at 0, never panics.
+        observe_phases(&children, &[t2, t0, t1]);
+        assert_eq!(children[0].get_sample_sum(), 300.0);
+        assert_eq!(children[1].get_sample_sum(), 350.0);
+        assert_eq!(children[0].get_sample_count(), 2);
     }
 }

@@ -196,6 +196,29 @@ impl StreamerReceiveStats {
 
 pub type Result<T> = std::result::Result<T, StreamerError>;
 
+/// `StreamerReceiveStats::name` of the turbine shred receivers
+/// (`ShredFetchStage` in solana-core).
+const SHRED_FETCH_RECEIVER_NAME: &str = "shred_fetch_receiver";
+
+/// Whether a receiver counts its receive calls in
+/// `agave_shred_receive_calls_total`: only the turbine shred receivers, and
+/// only without a coalesce window (with one, a call's packet count measures
+/// the window rather than the socket backlog).
+fn counts_shred_receive_calls(name: &str, coalesce: Option<Duration>) -> bool {
+    name == SHRED_FETCH_RECEIVER_NAME && coalesce.is_none_or(|coalesce| coalesce.is_zero())
+}
+
+/// Index into `SHRED_RECEIVE_CALL_SIZES` for a call that returned `len` packets.
+fn shred_receive_call_bucket(len: usize) -> usize {
+    match len {
+        0..=1 => 0,
+        2..=4 => 1,
+        5..=16 => 2,
+        17..=63 => 3,
+        _ => 4,
+    }
+}
+
 fn recv_loop<P: SocketProvider>(
     provider: &mut P,
     exit: &AtomicBool,
@@ -223,6 +246,11 @@ fn recv_loop<P: SocketProvider>(
     // Receive buffers outlive the batches they are handed to, so that a call that reads
     // fewer packets than it provisioned for does not throw the spare buffers away.
     let mut pool = PacketBufferPool::new();
+    let shred_receive_calls = counts_shred_receive_calls(stats.name, coalesce).then(|| {
+        solana_metrics::pipeline_metrics::SHRED_RECEIVE_CALL_SIZES.map(|size| {
+            solana_metrics::pipeline_metrics::SHRED_RECEIVE_CALLS_TOTAL.with_label_values(&[size])
+        })
+    });
 
     loop {
         let mut packet_batch = BytesPacketBatch::with_capacity(PACKETS_PER_BATCH);
@@ -250,6 +278,9 @@ fn recv_loop<P: SocketProvider>(
                         solana_metrics::pipeline_metrics::SHRED_STAGE_DURATION_US
                             .with_label_values(&["receive"])
                             .observe(receive_start.elapsed().as_micros() as f64);
+                    }
+                    if let Some(counters) = &shred_receive_calls {
+                        counters[shred_receive_call_bucket(len)].inc();
                     }
                     let StreamerReceiveStats {
                         packets_count,
@@ -631,6 +662,33 @@ mod test {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn test_shred_receive_call_gating_and_buckets() {
+        assert!(counts_shred_receive_calls("shred_fetch_receiver", None));
+        assert!(counts_shred_receive_calls(
+            "shred_fetch_receiver",
+            Some(Duration::ZERO)
+        ));
+        assert!(!counts_shred_receive_calls(
+            "shred_fetch_receiver",
+            Some(Duration::from_millis(5))
+        ));
+        assert!(!counts_shred_receive_calls(
+            "shred_fetch_repair_receiver",
+            None
+        ));
+        assert!(!counts_shred_receive_calls("test", Some(Duration::ZERO)));
+        let buckets: Vec<_> = [1, 2, 4, 5, 16, 17, 63, 64]
+            .into_iter()
+            .map(shred_receive_call_bucket)
+            .collect();
+        assert_eq!(buckets, [0, 1, 1, 2, 2, 3, 3, 4]);
+        assert_eq!(
+            solana_metrics::pipeline_metrics::SHRED_RECEIVE_CALL_SIZES.len(),
+            5
+        );
     }
 
     #[test]

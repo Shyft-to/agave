@@ -265,6 +265,10 @@ struct CompletedBankReplay {
     replay_progress: Arc<RwLock<ConfirmationProgress>>,
     // True when the bank completed via the unified scheduler path.
     is_unified_scheduler_enabled: bool,
+    // When the scheduler wait and the verification wait (plus the vote-release
+    // send) finished, for agave_replay_bank_complete_duration_us.
+    scheduler_done: Instant,
+    verification_done: Instant,
 }
 
 struct ProcessActiveBanksContext {
@@ -984,11 +988,19 @@ impl ReplayStage {
             }
 
             info!("ReplayStage has started");
+            let replay_loop_phases =
+                solana_metrics::pipeline_metrics::REPLAY_LOOP_PHASES.map(|phase| {
+                    solana_metrics::pipeline_metrics::REPLAY_LOOP_PHASE_DURATION_US
+                        .with_label_values(&[phase])
+                });
             loop {
                 // Stop getting entries if we get exit signal
                 if exit.load(Ordering::Relaxed) {
                     break;
                 }
+                // Phase boundaries of this iteration, for
+                // agave_replay_loop_phase_duration_us.
+                let loop_start = Instant::now();
 
                 if matches!(
                     Self::process_bank_forks_commands(
@@ -1019,6 +1031,7 @@ impl ReplayStage {
                     break;
                 }
 
+                let generate_start = Instant::now();
                 let mut generate_new_bank_forks_time =
                     Measure::start("generate_new_bank_forks_time");
                 if let Err(err) = Self::generate_new_bank_forks(
@@ -1039,6 +1052,7 @@ impl ReplayStage {
                     break;
                 }
                 generate_new_bank_forks_time.stop();
+                let generate_done = Instant::now();
 
                 // We either have a bank currently, OR there is a pending message to either reset or set
                 // the bank.
@@ -1053,6 +1067,7 @@ impl ReplayStage {
                 process_active_banks_context
                     .live_replay_entries
                     .prune_through(bank_forks.read().unwrap().root());
+                let absorbed = Instant::now();
 
                 let mut replay_active_banks_time = Measure::start("replay_active_banks_time");
                 let (mut ancestors, mut descendants) = {
@@ -1081,6 +1096,7 @@ impl ReplayStage {
                 };
                 let did_complete_bank = !new_frozen_slots.is_empty();
                 replay_active_banks_time.stop();
+                let active_banks_done = Instant::now();
 
                 // VAT health check
                 Self::maybe_report_vat_health(
@@ -1646,6 +1662,7 @@ impl ReplayStage {
                     );
                 }
 
+                let wait_start = Instant::now();
                 let mut wait_receive_time = Measure::start("wait_receive_time");
                 if !did_complete_bank {
                     // only wait for the signal if we did not just process a bank; maybe there are more slots available
@@ -1684,6 +1701,18 @@ impl ReplayStage {
                     }
                 }
                 wait_receive_time.stop();
+                solana_metrics::pipeline_metrics::observe_phases(
+                    &replay_loop_phases,
+                    &[
+                        loop_start,
+                        generate_start,
+                        generate_done,
+                        absorbed,
+                        active_banks_done,
+                        wait_start,
+                        Instant::now(),
+                    ],
+                );
 
                 replay_timing.update_common(
                     generate_new_bank_forks_time.as_us(),
@@ -4084,6 +4113,7 @@ impl ReplayStage {
         let replay_stats = bank_progress.replay_stats.clone();
 
         let scheduler_replay_outcome = Self::complete_scheduler_replay(bank, &replay_stats);
+        let scheduler_done = Instant::now();
         let is_unified_scheduler_enabled = matches!(
             scheduler_replay_outcome,
             SchedulerReplayOutcome::SchedulerReplayCompleted(_)
@@ -4103,6 +4133,7 @@ impl ReplayStage {
                     replay_bank_id: bank.bank_id(),
                     replay_slot: bank.slot(),
                 });
+        let verification_done = Instant::now();
 
         let replay_result = match scheduler_replay_outcome {
             SchedulerReplayOutcome::NoSchedulerReplay => Ok(()),
@@ -4114,6 +4145,8 @@ impl ReplayStage {
             replay_stats,
             replay_progress: bank_progress.replay_progress.clone(),
             is_unified_scheduler_enabled,
+            scheduler_done,
+            verification_done,
         })
     }
 
@@ -4196,6 +4229,7 @@ impl ReplayStage {
 
             assert_eq!(bank_slot, bank.slot());
             if bank.is_complete() {
+                let bank_complete_start = Instant::now();
                 let mut bank_complete_time = Measure::start("bank_complete_time");
                 let bank_progress = progress
                     .get_mut(&bank.slot())
@@ -4246,6 +4280,7 @@ impl ReplayStage {
                 if block_id.is_some() {
                     bank.set_block_id(block_id);
                 }
+                let block_id_done = Instant::now();
 
                 // Freeze the bank before sending to any auxiliary threads that may expect to be
                 // operating on a frozen bank.
@@ -4262,6 +4297,7 @@ impl ReplayStage {
                     Ok(())
                 };
                 solana_metrics::pipeline_latency::EXECUTED_TX_LATENCY.mark_replay_frozen(bank_slot);
+                let frozen = Instant::now();
 
                 datapoint_info!(
                     "bank_frozen",
@@ -4478,6 +4514,33 @@ impl ReplayStage {
                     )
                 }
                 bank_complete_time.stop();
+                let bank_complete_done = Instant::now();
+                {
+                    use solana_metrics::pipeline_metrics::{
+                        REPLAY_BANK_COMPLETE_DURATION_US, REPLAY_BANK_COMPLETE_PHASES,
+                        observe_phases,
+                    };
+                    let children = REPLAY_BANK_COMPLETE_PHASES
+                        .map(|phase| REPLAY_BANK_COMPLETE_DURATION_US.with_label_values(&[phase]));
+                    observe_phases(
+                        &children,
+                        &[
+                            bank_complete_start,
+                            completed_replay.scheduler_done,
+                            completed_replay.verification_done,
+                            block_id_done,
+                            frozen,
+                            bank_complete_done,
+                        ],
+                    );
+                    REPLAY_BANK_COMPLETE_DURATION_US
+                        .with_label_values(&["total"])
+                        .observe(
+                            bank_complete_done
+                                .saturating_duration_since(bank_complete_start)
+                                .as_micros() as f64,
+                        );
+                }
 
                 r_replay_stats.report_stats(
                     bank.slot(),
@@ -5757,6 +5820,8 @@ impl ReplayStage {
         }
         let parent_slot = parent.slot();
         let bank = Bank::new_from_parent_with_options(parent, leader, slot, new_bank_options);
+        // Splits agave_tx_pipeline_*segment pickup at bank creation.
+        solana_metrics::pipeline_latency::TX_PIPELINE_LATENCY.mark_slot_bank_created(slot);
         if let Some(slot_status_notifier) = slot_status_notifier {
             slot_status_notifier.read().unwrap().notify_created_bank(
                 slot,

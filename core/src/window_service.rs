@@ -433,6 +433,18 @@ impl ShredPayloadCache {
     }
 }
 
+/// Indices of the FEC sets holding the data shreds `indices`: FEC sets hold
+/// exactly `DATA_SHREDS_PER_FEC_BLOCK` data shreds and start at multiples of
+/// it (`ledger::shred::filter`).
+fn data_set_fec_sets(indices: &Range<u32>) -> Vec<u32> {
+    let fec_set_size = shred::DATA_SHREDS_PER_FEC_BLOCK as u32;
+    let first = indices.start - indices.start % fec_set_size;
+    let Some(last) = indices.end.checked_sub(1) else {
+        return Vec::new();
+    };
+    (first..=last).step_by(fec_set_size as usize).collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_insert<'db, F>(
     thread_pool: &ThreadPool,
@@ -489,6 +501,8 @@ where
             .filter_map(handle_shred)
             .collect()
     });
+    // Split point `deserialize` / `pre_insert` of agave_data_set_ready_split_duration_us.
+    let deserialized = Instant::now();
     ws_metrics.handle_packets_elapsed_us += now.elapsed().as_micros() as u64;
     ws_metrics.num_shreds_received += shreds.len();
     solana_metrics::pipeline_metrics::SHRED_STAGE_DURATION_US
@@ -592,6 +606,12 @@ where
     let mut partial_accepted: BTreeMap<Slot, Vec<u32>> = BTreeMap::new();
     let mut partial_completed: HashMap<Slot, Vec<u32>> = HashMap::new();
     let mut recovered_data_shreds = 0u64;
+    // Data sets sent to replay by this call, reported to the pipeline tracker
+    // after the insert call returns (its lock/insert/recovery timings are only
+    // known then): (slot, shred indices, origin, hook start, decode start,
+    // ready).
+    let mut pending_completions: Vec<(Slot, Range<u32>, ShredOrigin, Instant, Instant, Instant)> =
+        Vec::new();
     let mut before_write = |completed: &[CompletedDataSetInfo],
                             accepted: &[(Slot, u32, shred::Payload)]| {
         let accepted_at = Instant::now();
@@ -619,6 +639,7 @@ where
                     .or_default()
                     .push(info.indices.start);
             }
+            let decode_start = Instant::now();
             let decoded = shred_payload_cache
                 .get_contiguous(info.slot, &info.indices)
                 .and_then(|(payloads, origin)| {
@@ -627,20 +648,27 @@ where
                 });
             match decoded {
                 Some((component, origin)) => {
+                    // Taken before the send, so replay's pickup never precedes it.
+                    let ready = Instant::now();
+                    solana_metrics::pipeline_latency::TX_PIPELINE_LATENCY.mark_data_set_ready(
+                        info.slot,
+                        info.indices.start,
+                        ready,
+                    );
                     let _ = live_replay_sender.send(LiveReplayMessage::Entries {
                         slot: info.slot,
                         indices: info.indices.clone(),
                         component,
                         slot_full: info.slot_full,
                     });
-                    let tracker = &solana_metrics::pipeline_latency::TX_PIPELINE_LATENCY;
-                    tracker.mark_data_set_ready(info.slot, info.indices.start);
-                    tracker.mark_data_set_completed(
+                    pending_completions.push((
                         info.slot,
-                        info.indices.start,
-                        batch_received,
-                        origin.as_label(),
-                    );
+                        info.indices.clone(),
+                        origin,
+                        accepted_at,
+                        decode_start,
+                        ready,
+                    ));
                 }
                 None => {
                     warn!(
@@ -655,7 +683,7 @@ where
         }
     };
 
-    let completed_data_sets = blockstore.insert_shreds_at_location_handle_duplicate(
+    let insert_result = blockstore.insert_shreds_at_location_handle_duplicate(
         shreds,
         false, // is_trusted
         shred_recovery_context,
@@ -664,7 +692,48 @@ where
         &handle_duplicate,
         metrics,
         Some(&mut before_write),
-    )?;
+    );
+    // The lock, insertion and recovery timers all stop before the hook runs.
+    let insert_lock_us = metrics
+        .insert_lock_elapsed_us
+        .saturating_sub(before_insert_lock_us);
+    let insert_shreds_us = metrics
+        .insert_shreds_elapsed_us
+        .saturating_sub(before_insert_shreds_us);
+    let recovery_us = metrics
+        .shred_recovery_elapsed_us
+        .saturating_sub(before_recovery_us);
+    let report_completions =
+        |pending: Vec<(Slot, Range<u32>, ShredOrigin, Instant, Instant, Instant)>| {
+            for (slot, indices, origin, hook_start, decode_start, ready) in pending {
+                let fec_sets = data_set_fec_sets(&indices);
+                solana_metrics::pipeline_latency::TX_PIPELINE_LATENCY.mark_data_set_completed(
+                    slot,
+                    indices.start,
+                    &solana_metrics::pipeline_latency::DataSetCompletion {
+                        origin: origin.as_label(),
+                        fec_sets: &fec_sets,
+                        batch_received,
+                        deserialized,
+                        store_start,
+                        hook_start,
+                        decode_start,
+                        ready,
+                        insert_lock_us,
+                        insert_shreds_us,
+                        recovery_us,
+                    },
+                );
+            }
+        };
+    let completed_data_sets = match insert_result {
+        Ok(completed_data_sets) => completed_data_sets,
+        Err(err) => {
+            // The hook's data sets were already sent to replay: still report them.
+            report_completions(pending_completions);
+            return Err(err.into());
+        }
+    };
     if recovered_data_shreds > 0 {
         solana_metrics::pipeline_metrics::RECOVERED_DATA_SHREDS_TOTAL
             .with_label_values(&["recovered"])
@@ -693,6 +762,8 @@ where
             live_replay_sender,
         );
     }
+    // After the early-chunk sends, so they don't wait for this bookkeeping.
+    report_completions(pending_completions);
 
     let blockstore_store_us = &solana_metrics::pipeline_metrics::BLOCKSTORE_STORE_DURATION_US;
     blockstore_store_us
@@ -1171,6 +1242,73 @@ mod test {
         }
         // The slot's data set completed in this call and went to replay.
         assert!(live_replay_receiver.try_iter().count() > 0);
+    }
+
+    #[test]
+    fn test_data_set_fec_sets() {
+        assert_eq!(data_set_fec_sets(&(0..1)), [0]);
+        assert_eq!(data_set_fec_sets(&(0..32)), [0]);
+        assert_eq!(data_set_fec_sets(&(0..33)), [0, 32]);
+        assert_eq!(data_set_fec_sets(&(40..70)), [32, 64]);
+        assert_eq!(data_set_fec_sets(&(64..64)), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn test_run_insert_observes_data_set_ready_split() {
+        use solana_metrics::{
+            pipeline_latency::TX_PIPELINE_LATENCY,
+            pipeline_metrics::{DATA_SET_READY_SPLIT_DURATION_US, DATA_SET_READY_SPLIT_PHASES},
+        };
+        let ledger_path = get_tmp_ledger_path_auto_delete!();
+        let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+        let genesis_config = create_genesis_config(10_000).genesis_config;
+        let bank_forks = BankForks::new_rw_arc(Bank::new_for_tests(&genesis_config));
+        // A slot well above other tests' (the process-wide tracker prunes
+        // entries 64 slots behind a new highest slot) but within recovery's
+        // MAX_SHRED_SLOT_DISTANCE_FROM_ROOT (30k) of the root.
+        let (slot, parent) = (20_001, 20_000);
+        let (data_shreds, coding_shreds) = Shredder::new(slot, parent, 0, 0)
+            .unwrap()
+            .entries_to_merkle_shreds_for_tests(
+                &Keypair::new(),
+                &create_ticks(10, 0, Hash::default()),
+                true, // is_last_in_slot
+                Hash::new_from_array(rand::rng().random()),
+                0, // next_shred_index
+                0, // next_code_index
+                &mut ProcessShredsStats::default(),
+            );
+        for shred in data_shreds.iter().chain(&coding_shreds) {
+            TX_PIPELINE_LATENCY.mark_shred_fetched(slot, shred.fec_set_index(), shred.is_data());
+        }
+        let read = || {
+            DATA_SET_READY_SPLIT_PHASES.map(|phase| {
+                DATA_SET_READY_SPLIT_DURATION_US
+                    .with_label_values(&[phase, "recovered"])
+                    .get_sample_count()
+            })
+        };
+        let before = read();
+        // Every shred but data shred 0: the data set completes by recovery.
+        let batch: Vec<Shred> = data_shreds[1..]
+            .iter()
+            .chain(&coding_shreds)
+            .cloned()
+            .collect();
+        let (live_replay_sender, live_replay_receiver) = unbounded();
+        let mut cache = ShredPayloadCache::new(4, false);
+        run_insert_for_tests(
+            &blockstore,
+            &bank_forks,
+            &batch,
+            &mut cache,
+            &live_replay_sender,
+        );
+        assert!(live_replay_receiver.try_iter().count() > 0);
+        // Other tests can only add samples, so each phase gained at least one.
+        for (count_before, count_after) in before.iter().zip(read()) {
+            assert!(count_after > *count_before);
+        }
     }
 
     #[test]

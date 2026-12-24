@@ -338,7 +338,10 @@ pub static SLOT_CONFIRMATION_LATENCY: LazyLock<SlotConfirmationLatencyTracker> =
 /// underlying shred data, so it can't be read reliably from here (the
 /// replay path, a different, independent consumer of the same shreds).
 pub struct TxPipelineLatencyTracker {
-    data_set_started: DashMap<(u64, u32), Instant>,
+    /// `(slot, fec_set_index)` -> fetch-stage stamps of that FEC set's shreds.
+    data_set_started: DashMap<(u64, u32), FetchTimes>,
+    /// Slot -> when ReplayStage last created a bank for it.
+    bank_created: DashMap<u64, Instant>,
     /// `(slot, data set start index)` -> instant the decoded data set was
     /// sent to ReplayStage. Only populated on the live-replay path.
     data_set_ready: DashMap<(u64, u32), Instant>,
@@ -351,6 +354,44 @@ pub struct TxPipelineLatencyTracker {
     /// the others in this file.
     tx_started: DashMap<[u8; 64], TxCheckpoints>,
     max_slot_seen: AtomicU64,
+}
+
+/// Fetch-stage stamps of one FEC set's shreds.
+#[derive(Clone, Copy)]
+struct FetchTimes {
+    /// First shred of any type: the start of `tx_pipeline` for a data set
+    /// beginning at this FEC set.
+    first: Instant,
+    /// Latest data shred (`first` until one is fetched).
+    last_data: Instant,
+    /// Latest shred of any type.
+    last_any: Instant,
+}
+
+/// What `window_service` knows about one completed data set when it reports
+/// it to `TxPipelineLatencyTracker::mark_data_set_completed`; see
+/// `DATA_SET_READY_SPLIT_DURATION_US` for the phases these split.
+pub struct DataSetCompletion<'a> {
+    /// `turbine`, `repair` or `recovered`.
+    pub origin: &'a str,
+    /// Indices of the FEC sets the data set's shreds belong to.
+    pub fec_sets: &'a [u32],
+    /// `window_service` dequeued the batch whose insert completed the data set.
+    pub batch_received: Instant,
+    /// That batch was drained and deserialized.
+    pub deserialized: Instant,
+    /// The blockstore insert call started.
+    pub store_start: Instant,
+    /// The insert call's pre-write hook started.
+    pub hook_start: Instant,
+    /// The hook started assembling and decoding this data set.
+    pub decode_start: Instant,
+    /// Stamped just before the decoded data set was sent to ReplayStage.
+    pub ready: Instant,
+    /// The insert call's lock wait, insertion and recovery, in microseconds.
+    pub insert_lock_us: u64,
+    pub insert_shreds_us: u64,
+    pub recovery_us: u64,
 }
 
 struct TxCheckpoints {
@@ -369,6 +410,7 @@ impl TxPipelineLatencyTracker {
     fn new() -> Self {
         Self {
             data_set_started: DashMap::new(),
+            bank_created: DashMap::new(),
             data_set_ready: DashMap::new(),
             data_set_chunk_ready: DashMap::new(),
             tx_started: DashMap::new(),
@@ -377,63 +419,160 @@ impl TxPipelineLatencyTracker {
     }
 
     /// Mirrors `DeshredLatencyTracker::mark_started` -- records the
-    /// first-shred-seen instant for a data set, independently.
+    /// first-shred-seen instant for a data set, independently. Same as
+    /// `mark_shred_fetched` for a shred of unknown type (it never moves the
+    /// data-shred stamp).
     pub fn mark_data_set_started(&self, slot: u64, fec_set_index: u32) {
+        self.mark_shred_fetched(slot, fec_set_index, false);
+    }
+
+    /// Called by the fetch stage for each shred it passes on: records the
+    /// first fetch of any shred of the `(slot, fec_set_index)` FEC set (the
+    /// `tx_pipeline` start of a data set beginning there; never moved
+    /// afterwards), and the latest fetch of any shred and of a data shred
+    /// (`is_data`), which split `first_fetch_to_completing_recv`.
+    pub fn mark_shred_fetched(&self, slot: u64, fec_set_index: u32, is_data: bool) {
+        let now = Instant::now();
         self.data_set_started
             .entry((slot, fec_set_index))
-            .or_insert_with(Instant::now);
+            .and_modify(|times| {
+                times.last_any = now;
+                if is_data {
+                    times.last_data = now;
+                }
+            })
+            .or_insert(FetchTimes {
+                first: now,
+                last_data: now,
+                last_any: now,
+            });
         self.maybe_prune(slot);
+    }
+
+    /// Records that ReplayStage created a bank for `slot` (the latest
+    /// creation wins, so a bank dumped and created again gets the new time);
+    /// splits the pickup segment in `mark_tx_notified`.
+    /// Called on the replay and leader threads, so it never runs the full
+    /// `maybe_prune` (which sweeps every map): the fetch stage drives that.
+    /// It only bounds its own small map, for nodes without turbine traffic.
+    pub fn mark_slot_bank_created(&self, slot: u64) {
+        self.bank_created.insert(slot, Instant::now());
+        if self.bank_created.len() > 2 * MAX_TRACKED_SLOT_AGE as usize {
+            let cutoff = slot.saturating_sub(MAX_TRACKED_SLOT_AGE);
+            self.bank_created
+                .retain(|entry_slot, _| *entry_slot >= cutoff);
+        }
+    }
+
+    /// The bank-creation instant recorded for `slot`; for tests in other crates.
+    #[doc(hidden)]
+    pub fn slot_bank_created_for_tests(&self, slot: u64) -> Option<Instant> {
+        self.bank_created.get(&slot).map(|created| *created)
     }
 
     /// Records that the data set starting at `start_index` was decoded and
     /// handed to ReplayStage (end of the `fetch_to_data_set_ready` segment).
-    pub fn mark_data_set_ready(&self, slot: u64, start_index: u32) {
+    /// `ready` must be taken before the send, so that replay's pickup can
+    /// never precede it.
+    pub fn mark_data_set_ready(&self, slot: u64, start_index: u32, ready: Instant) {
         self.data_set_ready
             .entry((slot, start_index))
-            .or_insert_with(Instant::now);
+            .or_insert(ready);
     }
 
-    /// Splits the data set's `fetch_to_data_set_ready` span at
-    /// `completing_batch_received` (when `window_service` dequeued the shred
-    /// batch whose insert completed it) and records how its data shreds
-    /// arrived (`origin`: `turbine`, `repair` or `recovered`); see
-    /// `DATA_SET_COMPLETION_DURATION_US`. Call right after
-    /// `mark_data_set_ready` for the same data set: the end of the span is
-    /// taken here, a few nanoseconds after that mark. The completion is
-    /// counted even when no start was recorded for the data set.
+    /// Splits the data set's `fetch_to_data_set_ready` span (first fetch ->
+    /// `completion.ready`) at the completing batch's dequeue (see
+    /// `DATA_SET_COMPLETION_DURATION_US`) and into the finer phases of
+    /// `DATA_SET_READY_SPLIT_DURATION_US`. The completion is counted even when
+    /// no start was recorded for the data set. Every phase saturates at 0, so
+    /// out-of-order stamps never panic.
     pub fn mark_data_set_completed(
         &self,
         slot: u64,
         start_index: u32,
-        completing_batch_received: Instant,
-        origin: &str,
+        completion: &DataSetCompletion<'_>,
     ) {
-        let ready = Instant::now();
+        let DataSetCompletion {
+            origin,
+            fec_sets,
+            batch_received,
+            deserialized,
+            store_start,
+            hook_start,
+            decode_start,
+            ready,
+            insert_lock_us,
+            insert_shreds_us,
+            recovery_us,
+        } = *completion;
         crate::pipeline_metrics::DATA_SET_COMPLETIONS_TOTAL
             .with_label_values(&[origin])
             .inc();
         let Some(start) = self
             .data_set_started
             .get(&(slot, start_index))
-            .map(|start| *start)
+            .map(|times| times.first)
         else {
             return;
         };
+        let us = |from: Instant, to: Instant| to.saturating_duration_since(from).as_micros() as f64;
         let durations = &crate::pipeline_metrics::DATA_SET_COMPLETION_DURATION_US;
         durations
             .with_label_values(&["first_fetch_to_completing_recv", origin])
-            .observe(
-                completing_batch_received
-                    .saturating_duration_since(start)
-                    .as_micros() as f64,
-            );
+            .observe(us(start, batch_received));
         durations
             .with_label_values(&["completing_recv_to_ready", origin])
-            .observe(
-                ready
-                    .saturating_duration_since(completing_batch_received)
-                    .as_micros() as f64,
-            );
+            .observe(us(batch_received, ready));
+
+        // A recovered data set can be completed by a coding shred; otherwise
+        // the completing shred is its last data shred.
+        let any_shred = origin == "recovered";
+        let last_fetch = fec_sets
+            .iter()
+            .filter_map(|fec_set_index| {
+                self.data_set_started
+                    .get(&(slot, *fec_set_index))
+                    .map(|times| {
+                        if any_shred {
+                            times.last_any
+                        } else {
+                            times.last_data
+                        }
+                    })
+            })
+            .max()
+            .unwrap_or(start)
+            // `Ord::max`/`min`, not `clamp`: `start` can be later than
+            // `batch_received` (an entry re-created after pruning), and then
+            // both fetch phases are 0.
+            .max(start)
+            .min(batch_received);
+        let insert_timed_us = insert_lock_us
+            .saturating_add(insert_shreds_us)
+            .saturating_add(recovery_us);
+        let insert_other_us = (hook_start
+            .saturating_duration_since(store_start)
+            .as_micros() as u64)
+            .saturating_sub(insert_timed_us);
+        let values = [
+            us(start, last_fetch),
+            us(last_fetch, batch_received),
+            us(batch_received, deserialized),
+            us(deserialized, store_start),
+            insert_lock_us as f64,
+            insert_shreds_us as f64,
+            recovery_us as f64,
+            insert_other_us as f64,
+            us(hook_start, decode_start),
+            us(decode_start, ready),
+        ];
+        let split = &crate::pipeline_metrics::DATA_SET_READY_SPLIT_DURATION_US;
+        for (phase, value) in crate::pipeline_metrics::DATA_SET_READY_SPLIT_PHASES
+            .iter()
+            .zip(values)
+        {
+            split.with_label_values(&[phase, origin]).observe(value);
+        }
     }
 
     /// Called once per transaction when replay processes the data set
@@ -443,7 +582,11 @@ impl TxPipelineLatencyTracker {
     /// set (e.g. the data set arrived via repair/leader-local path with no
     /// fetch-stage timestamp).
     pub fn mark_tx_data_set(&self, signature: [u8; 64], slot: u64, fec_set_index: u32) {
-        if let Some(start) = self.data_set_started.get(&(slot, fec_set_index)) {
+        if let Some(start) = self
+            .data_set_started
+            .get(&(slot, fec_set_index))
+            .map(|times| times.first)
+        {
             let ready = self
                 .data_set_ready
                 .get(&(slot, fec_set_index))
@@ -452,7 +595,7 @@ impl TxPipelineLatencyTracker {
                 signature,
                 TxCheckpoints {
                     slot,
-                    start: *start,
+                    start,
                     ready,
                     picked_up: Instant::now(),
                     enqueued: None,
@@ -502,7 +645,7 @@ impl TxPipelineLatencyTracker {
         let Some(start) = self
             .data_set_started
             .get(&(slot, start_index))
-            .map(|start| *start)
+            .map(|times| times.first)
         else {
             return;
         };
@@ -585,6 +728,26 @@ impl TxPipelineLatencyTracker {
         observe("replay_pickup_to_committed", picked_up, enqueued);
         observe("commit_to_status_dequeued", enqueued, dequeued);
         observe("status_dequeued_to_notified", dequeued, now);
+
+        // Split the pickup at the slot's bank creation. A creation stamped
+        // after the pickup belongs to a later version of the slot's bank
+        // (dumped and created again): no split then.
+        if let Some(created) = self
+            .bank_created
+            .get(&checkpoints.slot)
+            .map(|created| *created)
+            .filter(|created| *created <= picked_up)
+        {
+            let family = if checkpoints.early { "early" } else { "whole" };
+            let boundary = created.max(ready).min(picked_up);
+            let split = &crate::pipeline_metrics::TX_PIPELINE_PICKUP_SPLIT_DURATION_US;
+            split
+                .with_label_values(&["bank_wait", family])
+                .observe(boundary.saturating_duration_since(ready).as_micros() as f64);
+            split
+                .with_label_values(&["loop", family])
+                .observe(picked_up.saturating_duration_since(boundary).as_micros() as f64);
+        }
     }
 
     fn maybe_prune(&self, slot: u64) {
@@ -595,6 +758,8 @@ impl TxPipelineLatencyTracker {
         let cutoff = slot - MAX_TRACKED_SLOT_AGE;
         self.data_set_started
             .retain(|(entry_slot, _), _| *entry_slot >= cutoff);
+        self.bank_created
+            .retain(|entry_slot, _| *entry_slot >= cutoff);
         self.data_set_ready
             .retain(|(entry_slot, _), _| *entry_slot >= cutoff);
         self.data_set_chunk_ready
@@ -820,7 +985,7 @@ mod test {
         let begin = Instant::now();
         tracker.mark_data_set_started(9, 300);
         sleep(Duration::from_millis(2));
-        tracker.mark_data_set_ready(9, 300);
+        tracker.mark_data_set_ready(9, 300, Instant::now());
         sleep(Duration::from_millis(2));
         tracker.mark_tx_data_set([7u8; 64], 9, 300);
         sleep(Duration::from_millis(2));
@@ -924,6 +1089,8 @@ mod test {
     #[test]
     fn test_data_set_completion_phases_sum_to_span() {
         use std::{thread::sleep, time::Duration};
+        // Also adds a `recovered` sample to the ready split.
+        let _lock = READY_SPLIT_LOCK.lock().unwrap();
         let durations = &crate::pipeline_metrics::DATA_SET_COMPLETION_DURATION_US;
         let completions = &crate::pipeline_metrics::DATA_SET_COMPLETIONS_TOTAL;
         let read = |phase: &str| {
@@ -940,8 +1107,13 @@ mod test {
         sleep(Duration::from_millis(3));
         let completing_batch_received = Instant::now();
         sleep(Duration::from_millis(2));
-        tracker.mark_data_set_ready(12, 64);
-        tracker.mark_data_set_completed(12, 64, completing_batch_received, "recovered");
+        let ready = Instant::now();
+        tracker.mark_data_set_ready(12, 64, ready);
+        tracker.mark_data_set_completed(
+            12,
+            64,
+            &completion_for_tests("recovered", &[64], completing_batch_received, ready),
+        );
         let elapsed_us = begin.elapsed().as_micros() as f64;
 
         let after = phases.map(read);
@@ -966,7 +1138,12 @@ mod test {
         let turbine_count_before = durations
             .with_label_values(&["completing_recv_to_ready", "turbine"])
             .get_sample_count();
-        tracker.mark_data_set_completed(999_990, 0, Instant::now(), "turbine");
+        let now = Instant::now();
+        tracker.mark_data_set_completed(
+            999_990,
+            0,
+            &completion_for_tests("turbine", &[0], now, now),
+        );
         assert_eq!(
             completions.with_label_values(&["turbine"]).get() - turbine_before,
             1
@@ -977,6 +1154,232 @@ mod test {
                 .get_sample_count(),
             turbine_count_before
         );
+    }
+
+    /// A completion whose window_service stamps are evenly spread between
+    /// `batch_received` and `ready`, with no insert timings.
+    fn completion_for_tests<'a>(
+        origin: &'a str,
+        fec_sets: &'a [u32],
+        batch_received: Instant,
+        ready: Instant,
+    ) -> DataSetCompletion<'a> {
+        let step = ready.saturating_duration_since(batch_received) / 5;
+        DataSetCompletion {
+            origin,
+            fec_sets,
+            batch_received,
+            deserialized: batch_received + step,
+            store_start: batch_received + step * 2,
+            hook_start: batch_received + step * 3,
+            decode_start: batch_received + step * 4,
+            ready,
+            insert_lock_us: 0,
+            insert_shreds_us: 0,
+            recovery_us: 0,
+        }
+    }
+
+    /// Serializes the tests that count samples they add to the global
+    /// `DATA_SET_READY_SPLIT_DURATION_US`.
+    static READY_SPLIT_LOCK: Mutex<()> = Mutex::new(());
+
+    /// `(count, sum)` of each `DATA_SET_READY_SPLIT_DURATION_US` phase for `origin`.
+    fn read_ready_split(origin: &str) -> Vec<(u64, f64)> {
+        crate::pipeline_metrics::DATA_SET_READY_SPLIT_PHASES
+            .iter()
+            .map(|phase| {
+                let h = crate::pipeline_metrics::DATA_SET_READY_SPLIT_DURATION_US
+                    .with_label_values(&[phase, origin]);
+                (h.get_sample_count(), h.get_sample_sum())
+            })
+            .collect()
+    }
+
+    /// Per-phase sums added since `before`, asserting one sample each.
+    fn ready_split_deltas(before: &[(u64, f64)], origin: &str) -> Vec<f64> {
+        before
+            .iter()
+            .zip(read_ready_split(origin))
+            .map(|((count_before, sum_before), (count_after, sum_after))| {
+                assert_eq!(count_after - count_before, 1);
+                sum_after - sum_before
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_data_set_ready_split_sums_to_span() {
+        use std::time::Duration;
+        let _lock = READY_SPLIT_LOCK.lock().unwrap();
+        let tracker = TxPipelineLatencyTracker::new();
+        let ms = Duration::from_millis;
+        // Data set 0..40 spans FEC sets 0 and 32. Data shreds of FEC set 32 are
+        // fetched last at t0 + 3ms; a coding shred of it at t0 + 4ms.
+        tracker.mark_shred_fetched(20, 0, true);
+        let start = tracker.data_set_started.get(&(20, 0)).unwrap().first;
+        tracker.data_set_started.insert(
+            (20, 32),
+            FetchTimes {
+                first: start + ms(1),
+                last_data: start + ms(3),
+                last_any: start + ms(4),
+            },
+        );
+        let batch_received = start + ms(5);
+        let completion = DataSetCompletion {
+            origin: "turbine",
+            fec_sets: &[0, 32],
+            batch_received,
+            deserialized: batch_received + ms(1),
+            store_start: batch_received + ms(2),
+            hook_start: batch_received + ms(10),
+            decode_start: batch_received + ms(11),
+            ready: batch_received + ms(13),
+            insert_lock_us: 1_000,
+            insert_shreds_us: 2_000,
+            recovery_us: 3_000,
+        };
+        let before = read_ready_split("turbine");
+        tracker.mark_data_set_completed(20, 0, &completion);
+        let deltas = ready_split_deltas(&before, "turbine");
+        // Turbine origin: last fetch is the last data shred, t0 + 3ms.
+        assert_eq!(
+            deltas,
+            [
+                3_000.0, 2_000.0, 1_000.0, 1_000.0, 1_000.0, 2_000.0, 3_000.0, 2_000.0, 1_000.0,
+                2_000.0
+            ]
+        );
+        assert_eq!(deltas.iter().sum::<f64>(), 18_000.0);
+
+        // Recovered origin: last fetch of any shred, t0 + 4ms.
+        let before = read_ready_split("recovered");
+        tracker.mark_data_set_completed(
+            20,
+            0,
+            &DataSetCompletion {
+                origin: "recovered",
+                ..completion
+            },
+        );
+        let deltas = ready_split_deltas(&before, "recovered");
+        assert_eq!(deltas[0], 4_000.0);
+        assert_eq!(deltas[1], 1_000.0);
+        assert_eq!(deltas.iter().sum::<f64>(), 18_000.0);
+    }
+
+    #[test]
+    fn test_data_set_ready_split_out_of_order_does_not_panic() {
+        use std::time::Duration;
+        let _lock = READY_SPLIT_LOCK.lock().unwrap();
+        let tracker = TxPipelineLatencyTracker::new();
+        // The tracker entry was (re-)created after the batch was dequeued.
+        let batch_received = Instant::now();
+        std::thread::sleep(Duration::from_millis(1));
+        tracker.mark_shred_fetched(21, 0, true);
+        let before = read_ready_split("repair");
+        tracker.mark_data_set_completed(
+            21,
+            0,
+            &completion_for_tests("repair", &[0, 32], batch_received, batch_received),
+        );
+        let deltas = ready_split_deltas(&before, "repair");
+        assert!(deltas.iter().all(|delta| *delta == 0.0), "{deltas:?}");
+
+        // Insert timings larger than the insert call: insert_other saturates.
+        let tracker = TxPipelineLatencyTracker::new();
+        tracker.mark_shred_fetched(22, 0, false);
+        let now = Instant::now();
+        let before = read_ready_split("repair");
+        tracker.mark_data_set_completed(
+            22,
+            0,
+            &DataSetCompletion {
+                insert_lock_us: 5_000_000,
+                ..completion_for_tests("repair", &[0], now, now)
+            },
+        );
+        let deltas = ready_split_deltas(&before, "repair");
+        assert_eq!(deltas[7], 0.0);
+    }
+
+    #[test]
+    fn test_slot_bank_created_is_bounded() {
+        let tracker = TxPipelineLatencyTracker::new();
+        for slot in 0..200 {
+            tracker.mark_slot_bank_created(slot);
+        }
+        assert!(tracker.bank_created.len() <= 2 * MAX_TRACKED_SLOT_AGE as usize + 1);
+        assert!(tracker.slot_bank_created_for_tests(0).is_none());
+        assert!(tracker.slot_bank_created_for_tests(199).is_some());
+    }
+
+    #[test]
+    fn test_shred_fetched_keeps_first_and_tracks_last() {
+        let tracker = TxPipelineLatencyTracker::new();
+        tracker.mark_shred_fetched(23, 0, false);
+        let first = tracker.data_set_started.get(&(23, 0)).unwrap().first;
+        tracker.mark_shred_fetched(23, 0, true);
+        let after_data = *tracker.data_set_started.get(&(23, 0)).unwrap();
+        tracker.mark_data_set_started(23, 0);
+        let times = *tracker.data_set_started.get(&(23, 0)).unwrap();
+        assert_eq!(times.first, first);
+        assert_eq!(times.last_data, after_data.last_data);
+        assert!(times.last_any >= after_data.last_any);
+        assert!(after_data.last_data >= first);
+    }
+
+    #[test]
+    fn test_tx_pipeline_pickup_split() {
+        use std::time::Duration;
+        let read = |phase: &str, family: &str| {
+            let h = crate::pipeline_metrics::TX_PIPELINE_PICKUP_SPLIT_DURATION_US
+                .with_label_values(&[phase, family]);
+            (h.get_sample_count(), h.get_sample_sum())
+        };
+        let _lock = TX_PIPELINE_SEGMENT_LOCK.lock().unwrap();
+        let tracker = TxPipelineLatencyTracker::new();
+        // Bank created 2ms after the data set was ready.
+        tracker.mark_data_set_started(30, 0);
+        tracker.mark_data_set_ready(30, 0, Instant::now());
+        std::thread::sleep(Duration::from_millis(2));
+        tracker.mark_slot_bank_created(30);
+        std::thread::sleep(Duration::from_millis(1));
+        tracker.mark_tx_data_set([40u8; 64], 30, 0);
+        tracker.mark_tx_status_received([40u8; 64], Instant::now());
+        let (wait_count, wait_sum) = read("bank_wait", "whole");
+        let (loop_count, loop_sum) = read("loop", "whole");
+        tracker.mark_tx_notified([40u8; 64]);
+        let (wait_count_after, wait_sum_after) = read("bank_wait", "whole");
+        let (loop_count_after, loop_sum_after) = read("loop", "whole");
+        assert_eq!(wait_count_after - wait_count, 1);
+        assert_eq!(loop_count_after - loop_count, 1);
+        assert!(wait_sum_after - wait_sum >= 2_000.0);
+        assert!(loop_sum_after - loop_sum >= 1_000.0);
+
+        // Bank created before the data set was ready: no bank wait.
+        tracker.mark_slot_bank_created(31);
+        tracker.mark_data_set_started(31, 0);
+        tracker.mark_data_set_ready(31, 0, Instant::now());
+        tracker.mark_tx_data_set([41u8; 64], 31, 0);
+        tracker.mark_tx_status_received([41u8; 64], Instant::now());
+        let (wait_count, wait_sum) = read("bank_wait", "whole");
+        tracker.mark_tx_notified([41u8; 64]);
+        let (wait_count_after, wait_sum_after) = read("bank_wait", "whole");
+        assert_eq!(wait_count_after - wait_count, 1);
+        assert_eq!(wait_sum_after, wait_sum);
+
+        // No bank creation recorded (or one after the pickup): no split.
+        tracker.mark_data_set_started(32, 0);
+        tracker.mark_data_set_ready(32, 0, Instant::now());
+        tracker.mark_tx_data_set([42u8; 64], 32, 0);
+        tracker.mark_tx_status_received([42u8; 64], Instant::now());
+        tracker.mark_slot_bank_created(32);
+        let (wait_count, _) = read("bank_wait", "whole");
+        tracker.mark_tx_notified([42u8; 64]);
+        assert_eq!(read("bank_wait", "whole").0, wait_count);
+        assert!(tracker.slot_bank_created_for_tests(32).is_some());
     }
 
     #[test]
